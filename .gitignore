@@ -1,0 +1,5 @@
+.orca/
+node_modules/
+*.shot.png
+.DS_Store
+.tmp/
