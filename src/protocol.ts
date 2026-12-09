@@ -113,6 +113,8 @@ export type TelemetrySnapshot = {
   sessions: SnapSession[]
   /** Total sessions in the workspace (the table may list fewer). */
   sessionN: number
+  /** SSH host alias the data was read from (a peer running the collector), when not this machine. */
+  peer?: string | null
 }
 
 export type AttachInput = { workspaceId: string | null; selectedSessionId: string }

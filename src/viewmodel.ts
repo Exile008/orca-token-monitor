@@ -81,6 +81,7 @@ export function isSnapshot(s: unknown): s is TelemetrySnapshot {
   if (!isObj(s) || s.v !== SNAPSHOT_VERSION) return false
   if (!(s.ws === null || isStr(s.ws)) || !isStr(s.sel) || !isNum(s.at)) return false
   if (!isBool(s.isRemote) || !isBool(s.degraded) || !isBool(s.backfilling)) return false
+  if (!(s.peer === undefined || s.peer === null || (isStr(s.peer) && s.peer.length <= 64))) return false
   if (s.mode !== 'LIVE' && s.mode !== 'LAST_TURN' && s.mode !== 'IDLE') return false
   if (!isNumOrNull(s.tps) || !isNumOrNull(s.peak) || !isNumOrNull(s.lastTurnTps) || !isNumOrNull(s.gen) || !isNumOrNull(s.quota)) return false
   if (!isStr(s.spark) || !isNum(s.working) || !isNum(s.g) || !isNum(s.sessionN) || !isTuple(s.b, 5)) return false
@@ -141,6 +142,8 @@ export type PlainCopy = {
   emptyDesc: string
   remoteTitle: string
   remoteDesc: string
+  peerTitle: (host: string) => string
+  peerDesc: string
   degradedNote: string
   generating: string
   peakInline: (p: string) => string
@@ -209,6 +212,8 @@ const EN_COPY: PlainCopy = {
   emptyDesc: 'Start Claude, Codex, or Antigravity in this workspace to see live throughput and token attribution.',
   remoteTitle: 'Remote workspace',
   remoteDesc: 'Transcripts stay on the remote host: speeds are estimated from Claude Code’s terminal status line, and token totals come from Orca only.',
+  peerTitle: (host) => 'Remote host · ' + host,
+  peerDesc: 'Read live over SSH from that host’s own transcripts.',
   degradedNote: 'Some oversized or unrecognized log lines were skipped.',
   generating: 'Generating ·',
   peakInline: (p) => `· Peak ${p} tok/s`,
@@ -277,6 +282,8 @@ const ZH_COPY: PlainCopy = {
   emptyDesc: '在当前工作区启动 Claude、Codex 或 Antigravity 后即可查看实时速率与用量明细。',
   remoteTitle: '远程工作区',
   remoteDesc: '会话日志在远程主机上：速率根据 Claude Code 终端状态行估算，用量仅来自 Orca 汇总。',
+  peerTitle: (host) => '远程主机 · ' + host,
+  peerDesc: '通过 SSH 实时读取该主机上的会话日志。',
   degradedNote: '已跳过部分超长或格式未识别的日志行。',
   generating: '生成中 ·',
   peakInline: (p) => `· 峰值 ${p} tok/s`,
@@ -855,9 +862,9 @@ export function buildViewModel(state: PanelState): PanelViewModel {
     compact: effectiveCompact,
     stale,
     backfilling: snap.backfilling,
-    isRemote: snap.isRemote,
-    remoteTitle: c.remoteTitle,
-    remoteDesc: c.remoteDesc,
+    isRemote: snap.isRemote || !!snap.peer,
+    remoteTitle: snap.peer ? c.peerTitle(snap.peer) : c.remoteTitle,
+    remoteDesc: snap.peer ? c.peerDesc : c.remoteDesc,
     degraded: snap.degraded,
     degradedNote: c.degradedNote,
     sessionSelectLabel: c.sessionLabel,

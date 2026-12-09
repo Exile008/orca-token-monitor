@@ -200,8 +200,10 @@ plugin holds itself to a stricter policy, checked by `src/core.test.ts`:
   `agy-sessions`. Only those top-level folders are trusted; a sub-folder symlinked elsewhere is
   refused. Resolution errors other than a missing path (`ELOOP`, `EACCES`) refuse; a component that
   merely starts with `..` (`..archive`) is fine.
-- **No network, no processes.** `src/` never imports `node:net`, `node:http`, `node:https`,
-  `node:tls`, `node:dgram`, `node:child_process` or `node:worker_threads`.
+- **No network, no processes — except the opt-in SSH peers.** `src/` never imports `node:net`,
+  `node:http`, `node:https`, `node:tls`, `node:dgram` or `node:worker_threads`. `node:child_process`
+  is allowed in `src/peers.ts` alone, which starts the system `ssh` client only for hosts listed in
+  the `sshPeers` setting (empty by default). See [SSH peers](#ssh-peers-other-machines).
 - **No conversation content leaves the parser.** Matched lines are parsed for token counts, model
   ids and timestamps only. Snapshots, checkpoints (`orca.storage` key `checkpoints.v1`) and logs
   hold numbers, ids, file paths, model names and a ≤ 32-character producer version (Claude
@@ -214,7 +216,36 @@ plugin holds itself to a stricter policy, checked by `src/core.test.ts`:
 - Orca's own `orca-claude-usage.json` / `orca-codex-usage.json` are never read.
 
 Capabilities: `workspace:read`, `agent:read`, `history:read`, `terminal:read` (remote speed
-estimates only), `storage:own`.
+estimates only), `settings:own` (the `sshPeers` list), `storage:own`.
+
+## SSH peers (other machines)
+
+Orca's Host API on one machine does not expose a paired Orca server's workspaces, agents or
+transcripts, so a bot or chat that lives on another computer can only be estimated from terminal
+output. With SSH peers the panel shows that machine's own numbers instead, read live from its
+transcripts:
+
+1. Make `ssh <alias>` work without a password from this machine (key in `~/.ssh`, a `Host` entry in
+   `~/.ssh/config`). `BatchMode=yes` is used, so it must not prompt.
+2. In Orca's plugin settings for Token Monitor, list the hosts in **远程主机（SSH）** (`sshPeers`),
+   one per line: `<alias> [macos|windows|linux] [path to Orca on that host]`, e.g. `apple macos` or
+   `win windows`.
+
+When the focused workspace is not on this machine, the worker runs `ssh -T <alias> <command>` for
+each listed host until one has it. The command starts the remote's **own Orca binary as Node**
+(`ELECTRON_RUN_AS_NODE=1`), and a short bootstrap reads this plugin's collector sources
+(`src/peer-agent.ts` and its imports, hashed) from stdin into `<tmp>/token-monitor-peer/<hash>`,
+so nothing has to be installed there. The collector resolves the workspace through that host's Orca
+records (`profiles/*/profile-state.db` folder workspaces, `agent-session-domain.db` chat sessions,
+both read-only), runs the same engine and prints snapshots as JSON lines; selection changes go back
+over stdin. The panel labels the data `远程主机 · <alias>`. A host that lacks the workspace is
+skipped for 5 minutes; a failed link keeps its last data and retries after 10/30/60 s; an unused
+link closes after 30 s; a collector exits when stdin closes and after 6 h at most.
+
+For both directions, each machine runs an SSH server and lists the other. On Windows, install the
+OpenSSH Server capability; for an administrator account sshd reads
+`%ProgramData%\ssh\administrators_authorized_keys`. Orca's worker environment lacks `PROGRAMDATA`,
+without which Windows `ssh.exe` exits 255 silently, so the plugin sets it for the child.
 
 On Windows, `lstat` can report device `0` on the system drive while `fstat` reports the volume
 serial; the descriptor check then compares file indexes only (`sameDevice` in `src/paths.ts`).

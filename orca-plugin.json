@@ -22,13 +22,37 @@
         "entry": "src/panel.html",
         "ui": "html"
       }
+    ],
+    "settings": [
+      {
+        "key": "sshPeers",
+        "title": "远程主机（SSH）",
+        "description": "在 Windows 上看 mac 的对话（或反过来）时，从这些主机通过 SSH 实时读取数据。每行一个：SSH 别名（~/.ssh/config 里的 Host）＋系统，例如 `apple macos` 或 `win windows`；可在末尾写 Orca 程序路径。对方不需要安装插件，只需能用密钥免密登录。留空则不连接任何主机。",
+        "type": "string",
+        "multiline": true,
+        "default": "",
+        "placeholder": "apple macos"
+      }
     ]
   },
   "capabilities": [
-    { "kind": "workspace:read" },
-    { "kind": "agent:read" },
-    { "kind": "history:read" },
-    { "kind": "terminal:read" },
-    { "kind": "storage:own" }
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "agent:read"
+    },
+    {
+      "kind": "history:read"
+    },
+    {
+      "kind": "terminal:read"
+    },
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "storage:own"
+    }
   ]
 }

@@ -209,8 +209,12 @@ test('policy: no network or process imports; files opened read-only under the al
   const forbidden = /from\s+['"](node:)?(net|http|https|tls|dgram|child_process|worker_threads)['"]/
   for (const f of files) {
     const src = fs.readFileSync(f, 'utf8')
-    assert.ok(!forbidden.test(src), `${f} imports a forbidden module`)
-    assert.ok(!/require\(/.test(src), `${f} uses require()`)
+    // peers.ts alone may start the system `ssh` client (the opt-in SSH peers setting).
+    const allowed = path.basename(f) === 'peers.ts' ? src.replace(/from\s+['"](node:)?child_process['"]/g, '') : src
+    assert.ok(!forbidden.test(allowed), `${f} imports a forbidden module`)
+    // peers.ts's BOOTSTRAP is a string sent to and run on the remote machine, not code run here.
+    const local = path.basename(f) === 'peers.ts' ? src.replace(/^const BOOTSTRAP = .*$/m, '') : src
+    assert.ok(!/require\(/.test(local), `${f} uses require()`)
     for (const m of src.matchAll(/openSync\(([^)]*)\)/g)) assert.match(m[1], /,\s*'r'\s*$/, `${f}: ${m[0]}`)
     assert.ok(!/immutable=1/.test(src) || f.endsWith('antigravity.ts'), `${f} mentions immutable=1`)
   }

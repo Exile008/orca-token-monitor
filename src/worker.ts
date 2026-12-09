@@ -9,6 +9,8 @@
 // - Snapshots go out at most 20 per 10 s (latest wins per panel), each at most 4 KB.
 
 import type { OrcaWorkerApi, PanelRequestContext } from 'orca/worker'
+import * as path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import {
   FOCUSED_WORKSPACE,
   LEASE_HOLD_MS,
@@ -20,8 +22,9 @@ import {
   type SelectOutput,
   type TelemetrySnapshot
 } from './protocol.ts'
-import { Engine, type HostLike, type WorkspaceState } from './engine.ts'
+import { Engine, fitSnapshot, type HostLike, type WorkspaceState } from './engine.ts'
 import { CHECKPOINT_KEY, defaultRoots, parseCheckpoints, type Roots } from './resolver.ts'
+import { buildBundle, parsePeers, PeerManager, realSpawn, type Bundle, type PeerView, type SpawnFn } from './peers.ts'
 
 type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue }
 
@@ -33,7 +36,16 @@ export type ServiceDeps = {
   roots?: Roots
   now?: () => number
   holdMs?: number
+  /** Starts `ssh` for peers (src/peers.ts); without it peers are never contacted. */
+  spawn?: SpawnFn
+  /** This plugin's `src` folder, where the collector sent to peers is read from. */
+  srcDir?: string
+  /** The `ssh` executable (tests). */
+  ssh?: string
 }
+
+/** How often the plugin setting `sshPeers` is re-read. */
+const SETTINGS_EVERY_MS = 30_000
 
 type Lease = {
   panel: string
@@ -103,12 +115,80 @@ export class TelemetryService {
   private writesInFlight = 0
   private stopped = false
   posts = 0
+  readonly peers: PeerManager
+  private settingsAt = 0
+  private bundle: Bundle | null = null
 
   constructor(deps: ServiceDeps) {
     this.deps = deps
     this.now = deps.now ?? Date.now
     this.engine = new Engine(deps.host, deps.roots ?? defaultRoots(), this.now)
+    this.peers = new PeerManager({
+      spawn:
+        deps.spawn ??
+        (() => {
+          throw new Error('peers are not available here')
+        }),
+      bundle: () => {
+        if (!this.bundle) {
+          if (!deps.srcDir) throw new Error('collector source folder unknown')
+          this.bundle = buildBundle(deps.srcDir)
+        }
+        return this.bundle
+      },
+      now: this.now,
+      onUpdate: () => {
+        if (this.leases.size > 0 && !this.stopped) this.guard(() => this.publish())
+      },
+      log: (m) => this.safeLog(m),
+      ssh: deps.ssh
+    })
     this.ready = this.loadCheckpoints()
+  }
+
+  /** Re-reads the `sshPeers` setting at most every 30 s (a missing capability means no peers). */
+  private async refreshSettings(force = false): Promise<void> {
+    const now = this.now()
+    if (!force && this.settingsAt && now - this.settingsAt < SETTINGS_EVERY_MS) return
+    this.settingsAt = now
+    try {
+      const res = (await this.deps.host.call('settings.get', {})) as { settings?: Record<string, unknown> } | null
+      this.peers.setPeers(parsePeers(res?.settings?.sshPeers))
+    } catch {
+      /* no settings here: keep the previous list */
+    }
+  }
+
+  /**
+   * Reads, or with `text` replaces, the `sshPeers` setting. Lines that do not parse are dropped, so
+   * what is saved is exactly what the worker will use.
+   */
+  async configurePeers(input: unknown): Promise<{ ok: boolean; peers: string[] }> {
+    const text = (input as { text?: unknown } | null)?.text
+    try {
+      if (typeof text === 'string' && text.length <= 4096) {
+        const list = parsePeers(text)
+        const clean = list.map((p) => [p.alias, p.os, p.runtime].filter(Boolean).join(' ')).join('\n')
+        await this.deps.host.call('settings.set', { key: 'sshPeers', value: clean })
+      }
+      await this.refreshSettings(true)
+      const res = (await this.deps.host.call('settings.get', {})) as { settings?: Record<string, unknown> } | null
+      return { ok: true, peers: parsePeers(res?.settings?.sshPeers).map((p) => p.alias + ' ' + p.os) }
+    } catch {
+      return { ok: false, peers: [] }
+    }
+  }
+
+  /** Peer data for a workspace this machine cannot read, when a listed peer has it. */
+  private peerView(real: string, sel: string): PeerView | null {
+    const ws = this.engine.workspaces.get(real)
+    if (!ws || !ws.discoveredAt || !ws.isRemote || !this.peers.configured) return null
+    return this.peers.want(real, sel)
+  }
+
+  private peerSnapshot(view: PeerView, leaseWs: string | null, real: string, sel: string, rev: number): TelemetrySnapshot | null {
+    if (!view.snap) return null
+    return fitSnapshot({ ...structuredClone(view.snap), rev, ws: this.publicWsFor(leaseWs, real), sel, at: this.now(), isRemote: false, peer: view.alias })
   }
 
   private async loadCheckpoints(): Promise<void> {
@@ -278,7 +358,10 @@ export class TelemetryService {
     if (!st.discoveredAt) this.pokeDirty.add(real)
     if (this.leases.size > 0) this.scheduleTick(0)
     if (!st.discoveredAt) return { ok: true, snapshot: null }
-    const snap = this.engine.snapshot(real, sel, ++this.rev, this.publicWsFor(ws, real))
+    const view = this.peerView(real, sel)
+    const peerSnap = view ? this.peerSnapshot(view, ws, real, sel, this.rev + 1) : null
+    if (peerSnap) this.rev++
+    const snap = peerSnap ?? this.engine.snapshot(real, sel, ++this.rev, this.publicWsFor(ws, real))
     this.lastKey.set(panel, keyOf(snap))
     this.pending.delete(panel)
     return { ok: true, snapshot: snap }
@@ -347,6 +430,7 @@ export class TelemetryService {
     let nextDelay = 30_000
     try {
       await this.ready
+      await this.refreshSettings()
       const forceRows = this.rowsDirty
       this.rowsDirty = false
       const needsFocused =
@@ -380,7 +464,10 @@ export class TelemetryService {
           }
         }
         nextDelay = Math.min(nextDelay, this.cadence(ws))
+        // A peer link is kept alive by being asked for; ask often enough.
+        if (ws.isRemote && this.peers.configured) nextDelay = Math.min(nextDelay, 5_000)
       }
+      this.peers.sweep()
       if (this.leases.size > 0) {
         this.engine.store.pool.closeIdle(this.now(), 60_000)
         if (this.engine.store.backfilling) this.ensureBackfill()
@@ -445,7 +532,8 @@ export class TelemetryService {
       if (!real) continue
       const ws = this.engine.workspaces.get(real)
       if (!ws || !ws.discoveredAt) continue
-      const snap = this.engine.snapshot(real, l.sel, this.rev + 1, this.publicWsFor(l.ws, real))
+      const view = this.peerView(real, l.sel)
+      const snap = (view && this.peerSnapshot(view, l.ws, real, l.sel, this.rev + 1)) || this.engine.snapshot(real, l.sel, this.rev + 1, this.publicWsFor(l.ws, real))
       const key = keyOf(snap)
       if (this.lastKey.get(l.panel) === key) {
         // Back to what this panel already shows: a queued newer value is superseded, never sent.
@@ -553,6 +641,7 @@ export class TelemetryService {
     if (this.backfillHandle) clearImmediate(this.backfillHandle)
     this.backfillHandle = null
     this.pending.clear()
+    this.peers.closeAll()
     this.guard(() => this.saveCheckpoints())
     this.engine.store.pause()
   }
@@ -593,12 +682,23 @@ function errMsg(e: unknown): string {
 
 let service: TelemetryService | null = null
 
+/** This file's folder (the plugin's `src`), or undefined if it cannot be told. */
+function workerDir(): string | undefined {
+  try {
+    return path.dirname(fileURLToPath(import.meta.url))
+  } catch {
+    return undefined
+  }
+}
+
 export default function activate(orca: OrcaWorkerApi): void {
   service = new TelemetryService({
     host: { call: (method, params) => (orca.host.call as (m: string, p?: unknown) => Promise<unknown>)(method, params) },
     storage: { get: (k) => orca.storage.get(k), set: (k, v) => orca.storage.set(k, v) },
     post: (snapshot, panel) => orca.panels.post('telemetry.snapshot', snapshot, { panel }),
-    log: (m) => orca.log(m)
+    log: (m) => orca.log(m),
+    spawn: realSpawn,
+    srcDir: workerDir()
   })
   const svc = service
   orca.panels.handle('telemetry.attach', (input, ctx) => {
@@ -625,6 +725,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       return { ok: false }
     }
   })
+  orca.panels.handle('telemetry.peers', (input) => svc.configurePeers(input))
 }
 
 export async function deactivate(): Promise<void> {

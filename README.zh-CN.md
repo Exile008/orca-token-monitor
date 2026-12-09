@@ -115,11 +115,24 @@ panel.html / panel-client.ts ──plugin.request('telemetry.attach')──▶ w
 虽然 `trusted-worker` 运行在独立 Node 进程中，本插件在代码与单元测试（`src/core.test.ts`、`src/worker-lifecycle.test.ts`）中自我施加了更严格的约束：
 
 - **只读与物理路径隔离**：所有目标文件、目录与 Antigravity SQLite 数据库均先经 `realpathSync` 校验段边界，仅允许以只读（`'r'`）方式打开 `~/.claude/projects`、`~/.codex/sessions` 与 Orca 用户数据目录（`ORCA_USER_DATA_PATH` 或 `~/Library/Application Support/orca`）下的内容，并在打开后核验 `(dev, ino)` 防止符号链接替换。
-- **零网络、零子进程**：源码中严禁引入 `net`、`http`、`https`、`tls`、`dgram`、`child_process`、`worker_threads`。
+- **零网络、零子进程（SSH 远程主机除外，需手动开启）**：源码中严禁引入 `net`、`http`、`https`、`tls`、`dgram`、`worker_threads`；`child_process` 仅允许在 `src/peers.ts` 中使用，且只为 `sshPeers` 设置里列出的主机启动系统自带的 `ssh`（默认为空）。
 - **对话正文不落盘、不出解析器**：仅提取 Token 计数、模型名与时间戳；本地文件夹工作区向面板仅传递不可逆哈希 ID（`opaque:<hex>`），不暴露本地路径。
 - **不干扰宿主机数据库**：Antigravity `conversation_summaries.db` 仅在发现会话需要且 DB/`-wal` 变更时以 `readOnly: true` 与 `busy_timeout = 0` 短暂查询并立即关闭（最多每 10 秒一次），遇忙保留上次缓存；绝不读取 Orca 自用的 `orca-claude-usage.json` / `orca-codex-usage.json`。
 
-所需权限：`workspace:read`、`agent:read`、`history:read`、`storage:own`。
+所需权限：`workspace:read`、`agent:read`、`history:read`、`terminal:read`、`settings:own`、`storage:own`。
+
+---
+
+## 远程主机（SSH）
+
+Orca 的 Host API 看不到已配对的远程 Orca 上的工作区和会话记录，所以默认只能凭终端输出估算远程 bot 的速率。配置 SSH 远程主机后，面板显示的是对方机器上的真实数据：
+
+1. 确保在本机执行 `ssh <别名>` 能免密登录（`~/.ssh/config` 中配好 `Host` 与密钥）。插件使用 `BatchMode=yes`，不能有任何交互提示。
+2. 在 Orca 的插件设置里，给 Token Monitor 的 **远程主机（SSH）** 一栏每行填一台：`<别名> [macos|windows|linux] [对方的 Orca 路径]`，例如 `apple macos`、`win windows`。
+
+当前聚焦的工作区不在本机时，插件会依次对列出的主机执行 `ssh -T <别名>`。远端用**它自己的 Orca 程序当作 Node 运行**（`ELECTRON_RUN_AS_NODE=1`），引导脚本从 stdin 接收采集器源码（`src/peer-agent.ts` 及其依赖，带哈希）并写入 `<tmp>/token-monitor-peer/<hash>`，因此对方无需安装任何东西。采集器通过对方 Orca 的记录（只读打开 `profile-state.db` 与 `agent-session-domain.db`）找到该工作区，跑同一个统计引擎，以 JSON 行实时回传快照。面板标题显示为“远程主机 · <别名>”。
+
+要双向互看，两台机器都要开 SSH 服务并互相列出。Windows 需安装“OpenSSH 服务器”可选功能；管理员账户的公钥放在 `%ProgramData%\ssh\administrators_authorized_keys`。
 
 ---
 
