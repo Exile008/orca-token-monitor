@@ -40,8 +40,9 @@ Requires Orca 1.4.259 or newer (`history:read` arrived in 1.4.259; Host API 1.10
 
 **Orca chats and bots.** Conversations that run without a terminal (Orca's chat panel, bots under
 `~/.orca/bots/<name>`, bot conversation keys `person:<folder>:<bot>:<account>`) are tracked like any
-other session: their folder workspace is resolved, Claude transcripts written there are found even
-when Orca's session history lists none (newest 8 from the last three days), and a transcript that is
+other session: their folder workspace is resolved, Claude transcripts and Codex rollouts (matched by
+their `cwd`) written there are found even when Orca's session history does not list them (newest 8
+each from the last three days), and a transcript that is
 growing live counts as a working agent (`agents.list` never reports these), so the hero shows `LIVE`
 while the chat replies. Transcripts of Orca-managed Claude accounts
 (`<orcaData>/claude-profiles/<id>/home/projects`) are searched too.

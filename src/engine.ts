@@ -380,6 +380,13 @@ export class Engine {
         files.add(store.track(sub, 'claude', `${r.sessionId}:${path.basename(sub, '.jsonl')}`, r.sessionId, ws.id).path)
       if (!ws.extraSessions.has(r.sessionId)) ws.extraSessions.set(r.sessionId, { agent: 'claude', updatedAt: 0, title: '' })
     }
+    // Codex rollouts of this folder Orca has not listed (Codex chats and bots), same window.
+    for (const r of store.codex.recentInWorkspace(wsPath, now, extraWindow)) {
+      if (wanted.has(r.sessionId) || [...wanted.keys()].some((k) => k.toLowerCase() === r.sessionId)) continue
+      files.add(store.track(r.path, 'codex', r.sessionId, null, ws.id).path)
+      for (const sub of store.codex.subagents(r.sessionId)) files.add(store.track(sub, 'codex', codexIdFromName(path.basename(sub)) ?? sub, r.sessionId, ws.id).path)
+      if (!ws.extraSessions.has(r.sessionId)) ws.extraSessions.set(r.sessionId, { agent: 'codex', updatedAt: 0, title: '' })
+    }
     // Antigravity conversations of this folder (and their subagents) from the summaries DB.
     if (brain.size > 0) {
       const convs = conversationsForWorkspace(store.agy.conversations(now), wsPath)

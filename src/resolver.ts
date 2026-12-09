@@ -479,7 +479,7 @@ export class CodexIndex {
   private readonly dirs = new Map<string, DirCache>()
   private readonly byId = new Map<string, string>()
   /** Line-0 parent per rollout path, with the file identity it was read from. */
-  private readonly parentOf = new Map<string, { parent: string | null; ino: number; mtimeMs: number }>()
+  private readonly parentOf = new Map<string, { parent: string | null; cwd: string | null; ino: number; mtimeMs: number }>()
   private readonly children = new Map<string, Set<string>>()
   /** Indexed rollout paths per day folder, so files that disappear are dropped from every map. */
   private readonly filesByDir = new Map<string, Map<string, string>>()
@@ -534,9 +534,11 @@ export class CodexIndex {
       this.forgetParent(p)
       const head = readHead(p, this.roots, 16 * 1024)
       let parent: string | null = null
+      let cwd: string | null = null
       if (head) {
         const nl = head.indexOf(0x0a)
         const line0 = head.subarray(0, nl >= 0 ? nl : head.length)
+        cwd = jsonStringAfter(line0, '"cwd":"')
         const key = Buffer.from('"parent_thread_id":"')
         const i = line0.indexOf(key)
         if (i >= 0) {
@@ -545,7 +547,7 @@ export class CodexIndex {
           if (q > s && q - s <= 64) parent = line0.toString('latin1', s, q).toLowerCase()
         }
       }
-      this.parentOf.set(p, { parent, ino: st.ino, mtimeMs: st.mtimeMs })
+      this.parentOf.set(p, { parent, cwd, ino: st.ino, mtimeMs: st.mtimeMs })
       if (parent && parent !== id) {
         let set = this.children.get(parent)
         if (!set) this.children.set(parent, (set = new Set()))
@@ -601,6 +603,54 @@ export class CodexIndex {
   subagents(sessionId: string): string[] {
     return [...(this.children.get(sessionId.toLowerCase()) ?? [])]
   }
+
+  /**
+   * Main rollouts (no parent) of the last seven day folders whose `session_meta` cwd is the
+   * workspace or inside it and that were written in the last `withinMs`, newest first. This finds
+   * Codex chats and bots Orca does not list (a bot's rollout can run for days).
+   */
+  recentInWorkspace(wsPath: string, now: number, withinMs: number, max = 8): { sessionId: string; path: string }[] {
+    this.refresh(now)
+    const out: { sessionId: string; path: string; mtimeMs: number }[] = []
+    for (const [p, meta] of this.parentOf) {
+      if (meta.parent || !meta.cwd || !pathWithin(meta.cwd, wsPath)) continue
+      let mtimeMs = meta.mtimeMs
+      try {
+        mtimeMs = fs.statSync(p).mtimeMs
+      } catch {
+        continue
+      }
+      if (now - mtimeMs > withinMs) continue
+      const id = codexIdFromName(path.basename(p))
+      if (id) out.push({ sessionId: id, path: p, mtimeMs })
+    }
+    out.sort((a, b) => b.mtimeMs - a.mtimeMs)
+    return out.slice(0, max).map(({ sessionId, path: p }) => ({ sessionId, path: p }))
+  }
+}
+
+/** The JSON string value that follows `key` (e.g. `"cwd":"`) in `line`, unescaped; null if cut off. */
+export function jsonStringAfter(line: Buffer, key: string): string | null {
+  const k = Buffer.from(key)
+  const i = line.indexOf(k)
+  if (i < 0) return null
+  const s = i + k.length
+  for (let j = s; j < line.length && j - s <= 4096; j++) {
+    const c = line[j]
+    if (c === 0x5c) {
+      j++
+      continue
+    }
+    if (c === 0x22) {
+      try {
+        const v = JSON.parse(line.toString('utf8', s - 1, j + 1)) as unknown
+        return typeof v === 'string' ? v : null
+      } catch {
+        return null
+      }
+    }
+  }
+  return null
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -170,6 +170,48 @@ describe('Terminal estimates for remote workspaces', () => {
 })
 
 describe('Orca chats and bots (no terminal)', () => {
+  test('a Codex bot Orca does not list is found by its rollout cwd, with its subagent', () => scratch(async (roots, tmp) => {
+    const botDir = path.join(tmp, '.orca', 'bots', 'bot-3')
+    fs.mkdirSync(botDir, { recursive: true })
+    const day = path.join(roots.codexSessions[0], '2026', '12', '09')
+    fs.mkdirSync(day, { recursive: true })
+    const main = '01a246a2-5067-7841-9fb4-b533f3d67010'
+    const child = '01a25848-dda7-7370-8853-26ac6ab65574'
+    const usage = (out: number, ms: number) => JSON.stringify({ type: 'event_msg', timestamp: new Date(T0 + ms).toISOString(), payload: { type: 'token_count', info: {
+      total_token_usage: { input_tokens: 10, cached_input_tokens: 0, output_tokens: out, reasoning_output_tokens: 0, total_tokens: 10 + out },
+      last_token_usage: { input_tokens: 10, cached_input_tokens: 0, output_tokens: out, reasoning_output_tokens: 0, total_tokens: 10 + out } } } })
+    const meta = (id: string, parent?: string) => JSON.stringify({ type: 'session_meta', payload: { id, cwd: botDir, originator: 'orca_desktop', instructions: 'x'.repeat(2000), ...(parent ? { parent_thread_id: parent } : {}) } })
+    const mainPath = path.join(day, `rollout-2026-12-09T08-00-00-${main}.jsonl`)
+    const childPath = path.join(day, `rollout-2026-12-09T09-00-00-${child}.jsonl`)
+    fs.writeFileSync(mainPath, meta(main) + '\n' + usage(120, -5000) + '\n')
+    fs.writeFileSync(childPath, meta(child, main) + '\n' + usage(30, -4000) + '\n')
+    // Another folder's rollout is not this bot's.
+    fs.writeFileSync(path.join(day, 'rollout-2026-12-09T07-00-00-01a20000-0000-7000-8000-000000000000.jsonl'), JSON.stringify({ type: 'session_meta', payload: { id: 'x', cwd: path.join(tmp, 'elsewhere') } }) + '\n')
+    for (const p of [mainPath, childPath]) fs.utimesSync(p, new Date(T0 - 60_000), new Date(T0 - 60_000))
+    const host = {
+      async call(method: string) {
+        if (method === 'workspace.list') return { workspaces: [{ id: 'folder:b3', path: botDir, name: 'bot-3', hostId: null, kind: 'folder' }] }
+        if (method === 'agents.list') return { agents: [] }
+        if (method === 'agent.listSessions') return { sessions: [] }
+        throw Error(method)
+      }
+    }
+    const e = new Engine(host, roots, () => T0)
+    try {
+      const ws = e.workspace('folder:b3')
+      await e.discover(ws)
+      assert.equal(ws.files.size, 2)
+      e.poll(ws)
+      const snap = e.snapshot(ws.id, 'all', 1)
+      assert.equal(snap.agents[0].k, 'codex')
+      assert.equal(snap.agents[0].subN, 1)
+      assert.equal(snap.b[3], 150)
+      assert.deepEqual(snap.sessions.map((s) => s.id), [main])
+    } finally {
+      e.store.pause()
+    }
+  }))
+
   test('a bot folder with no listed sessions finds its transcript and shows it working while it grows', () => scratch(async (roots, tmp) => {
     const botDir = path.join(tmp, '.orca', 'bots', 'buddy')
     fs.mkdirSync(botDir, { recursive: true })
