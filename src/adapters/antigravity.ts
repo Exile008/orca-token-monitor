@@ -14,7 +14,7 @@
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { canonicalPath, fileIdentity, isInsideAny } from '../paths.ts'
+import { canonicalPath, fileIdentity, isInsideAny, pathWithin } from '../paths.ts'
 import {
   addBuckets,
   findAsciiField,
@@ -448,7 +448,7 @@ export class AgyIndex {
 /** Conversations whose workspace list names `wsPath` (or a folder inside it), plus their subagents. */
 export function conversationsForWorkspace(rows: readonly AgyConversation[], wsPath: string): AgyConversation[] {
   const root = normalizePath(wsPath)
-  const inside = (p: string) => p === root || p.startsWith(root + '/')
+  const inside = (p: string) => pathWithin(p, root)
   const hits = new Set<string>()
   for (const r of rows) if (r.paths.some(inside)) hits.add(r.id)
   // Subagents: children of matched conversations (two levels is enough in practice).

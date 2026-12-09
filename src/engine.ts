@@ -8,6 +8,8 @@ import { conversationsForWorkspace } from './adapters/antigravity.ts'
 import { codexIdFromName } from './adapters/codex.ts'
 import { addBuckets, grossTotal, toTuple, zeroBuckets, type AgentKind, type Buckets } from './adapters/types.ts'
 import { ACTIVE_MS, combinedSpeed, computeStreamRates, scopeTurn, type StreamRates } from './streamrates.ts'
+import { pathKey } from './paths.ts'
+import { parseTerminalTokens, TerminalRate, turnTps, type TermTurn } from './termrates.ts'
 
 /** A file's rate states: its live state plus, while a backfill runs, the history's. */
 const statesOf = (f: TrackedFile): StreamRates[] => (f.histRates ? [f.rates, f.histRates] : [f.rates])
@@ -19,7 +21,7 @@ import { FileStore, fileDegraded, fileTotals, type Roots, type TrackedFile } fro
 import { SNAPSHOT_MAX_BYTES, SNAPSHOT_VERSION, type SnapAgent, type SnapSession, type SnapSub, type StepTuple, type TelemetrySnapshot } from './protocol.ts'
 
 /** The slice of `orca.host` the engine uses (a stand-in in tests). */
-export type HostLike = { call(method: string, params?: unknown): Promise<unknown> }
+export type HostLike = { call(method: string, params?: unknown): Promise<unknown>; has?(method: string): boolean }
 
 export type WsRow = { id: string; path: string; name: string; branch: string | null; hostId: string | null; kind: string }
 export type LiveAgent = {
@@ -28,6 +30,7 @@ export type LiveAgent = {
   stateStartedAt: number
   sessionId: string | null
   title: string
+  terminalId?: string | null
 }
 export type SessionRow = { sessionId: string; agent: string; title: string; updatedAt: number; totalTokens: number; running: boolean }
 
@@ -63,20 +66,49 @@ export function agentKind(agent: string | null | undefined): AgentKind | null {
 export function pathFromWorkspaceId(id: string): string | null {
   const parts = id.split('::')
   for (let i = parts.length - 1; i >= 0; i--) {
-    if (parts[i].startsWith('/')) return parts[i]
+    const p = parts[i]
+    // POSIX, Windows drive (`D:\…`, `D:/…`) and UNC (`\\server\share`) paths.
+    if (p.startsWith('/') || /^[A-Za-z]:[\\/]/.test(p) || p.startsWith('\\\\')) return p
   }
   return null
 }
 
+/**
+ * The workspace-list ids an id can stand for, most specific first: the id itself, a bot
+ * conversation key (`person:<folder>:<bot>:<account>`) as its folder workspace (`folder:<folder>`),
+ * and a paired-host id (`<hostId>|<id>`) without its host prefix.
+ */
+export function workspaceIdForms(id: string): string[] {
+  const out = [id]
+  const person = /^person:([^:]+):[^:]+:[^:]+$/.exec(id)
+  if (person) {
+    try {
+      out.push('folder:' + decodeURIComponent(person[1]))
+    } catch {
+      /* not an encoded key */
+    }
+  }
+  const bar = id.indexOf('|')
+  if (bar > 0 && bar < id.length - 1) out.push(id.slice(bar + 1))
+  return out
+}
+
 export function matchWorkspaceRow(rows: readonly WsRow[], id: string): WsRow | null {
-  for (const r of rows) if (r.id === id) return r
-  for (const r of rows) if (id.endsWith(r.id) || r.id.endsWith(id)) return r
+  const forms = workspaceIdForms(id)
+  for (const f of forms) for (const r of rows) if (r.id === f) return r
+  for (const f of forms) for (const r of rows) if (r.id && (f.endsWith(r.id) || r.id.endsWith(f))) return r
   const p = pathFromWorkspaceId(id)
-  if (p) for (const r of rows) if (r.path === p) return r
+  if (p) {
+    const k = pathKey(p)
+    for (const r of rows) if (r.path && pathKey(r.path) === k) return r
+  }
   return null
 }
 
 export const isLocalHost = (hostId: string | null): boolean => hostId === null || hostId === 'local'
+
+/** A transcript that grew this recently counts as a working agent when no terminal reports one. */
+export const INFERRED_WORKING_MS = 6_000
 
 function asArray(v: unknown, key: string): unknown[] {
   if (v && typeof v === 'object' && Array.isArray((v as Record<string, unknown>)[key])) return (v as Record<string, unknown[]>)[key]
@@ -157,8 +189,92 @@ export class Engine {
     }
   }
 
+  /** Agents Orca reports working, plus conversations whose transcript is growing with no terminal. */
   workingCount(ws: WorkspaceState): number {
-    return ws.agents.filter((a) => a.state === 'working').length
+    return ws.agents.filter((a) => a.state === 'working').length + this.inferredWorking(ws).size
+  }
+
+  /**
+   * Sessions of the workspace whose transcript grew in the last few seconds while no Orca terminal
+   * agent stands for them: Orca's chat conversations and bots run without a terminal, so
+   * `agents.list` never reports them working. The growth must be an append seen live (never the
+   * first read), so attaching to an idle transcript does not look like work.
+   */
+  inferredWorking(ws: WorkspaceState, sel = 'all'): Set<string> {
+    const out = new Set<string>()
+    // Only once Orca's agent list is known, and never while a working terminal agent cannot be
+    // tied to its session (its transcript may be the growing one).
+    if (ws.isRemote || !ws.discoveredAt) return out
+    if (ws.agents.some((a) => !a.sessionId && a.state === 'working')) return out
+    const now = this.clock()
+    const known = new Set<string>()
+    for (const a of ws.agents) if (a.sessionId) known.add(a.sessionId)
+    for (const p of ws.files) {
+      const f = this.store.files.get(p)
+      if (!f || !f.liveGrowthMs || now - f.liveGrowthMs > INFERRED_WORKING_MS) continue
+      const sid = f.parentSessionId ?? f.sessionId
+      if (known.has(sid) || known.has(f.sessionId)) continue
+      if (sel !== 'all' && sid !== sel && f.sessionId !== sel) continue
+      out.add(sid)
+    }
+    return out
+  }
+
+  // -------------------------------------------------------------------------------------------
+  // Remote workspaces: estimates from agent terminals
+
+  /** Per terminal: the sampled working-line counter. */
+  readonly termRates = new Map<string, TerminalRate>()
+  /** Set once Orca refuses `terminal.read` (capability not granted), so it is not retried. */
+  private termReadDenied = false
+
+  private termRateFor(ws: WorkspaceState, a: LiveAgent): TerminalRate | null {
+    return a.terminalId ? (this.termRates.get(ws.id + '\u0000' + a.terminalId) ?? null) : null
+  }
+
+  /**
+   * For a remote workspace, reads the newest lines of each working agent's terminal (at most once
+   * a second each) and feeds the working-line token counter. Local workspaces never come here.
+   */
+  async pollTerminals(ws: WorkspaceState): Promise<boolean> {
+    if (!ws.isRemote || this.termReadDenied) return false
+    if (this.host.has && !this.host.has('terminal.read')) return false
+    let changed = false
+    const live = new Set<string>()
+    for (const a of ws.agents) {
+      if (!a.terminalId) continue
+      const key = ws.id + '\u0000' + a.terminalId
+      live.add(key)
+      let tr = this.termRates.get(key)
+      if (a.state !== 'working' && !tr?.active) continue
+      const now = this.clock()
+      if (tr && now - tr.lastReadMs < 900) continue
+      let lines: string[] = []
+      try {
+        const res = (await this.host.call('terminal.read', { terminalId: a.terminalId, maxLines: 30 })) as { lines?: unknown } | null
+        lines = Array.isArray(res?.lines) ? res.lines.filter((l): l is string => typeof l === 'string') : []
+      } catch (e) {
+        const code = e && typeof e === 'object' && 'code' in e ? String((e as { code: unknown }).code) : ''
+        if (code === 'capability_denied' || code === 'not_permitted' || code === 'unknown_method') {
+          this.termReadDenied = true
+          return changed
+        }
+        continue
+      }
+      if (!tr) {
+        tr = new TerminalRate()
+        this.termRates.set(key, tr)
+      }
+      const at = this.clock()
+      tr.lastReadMs = at
+      if (tr.feed(parseTerminalTokens(lines), at)) changed = true
+    }
+    // Forget terminals the workspace no longer has.
+    const prefix = ws.id + '\u0000'
+    for (const k of [...this.termRates.keys()]) if (k.startsWith(prefix) && !live.has(k)) this.termRates.delete(k)
+    if (this.termRates.size > 64) for (const k of [...this.termRates.keys()].slice(0, this.termRates.size - 64)) this.termRates.delete(k)
+    if (changed) this.rev++
+    return changed
   }
 
   /** Refreshes agents and sessions from Orca and (local only) the transcript files they map to. */
@@ -185,7 +301,8 @@ export class Engine {
               state: (state === 'working' || state === 'blocked' || state === 'waiting' ? state : 'done') as LiveAgent['state'],
               stateStartedAt: num(o.stateStartedAt),
               sessionId: typeof o.sessionId === 'string' && o.sessionId ? o.sessionId : null,
-              title: str(o.title) || str(task?.title)
+              title: str(o.title) || str(task?.title),
+              terminalId: typeof o.terminalId === 'string' && o.terminalId ? o.terminalId : null
             }
           })
           break
@@ -251,13 +368,15 @@ export class Engine {
         if (p) files.add(store.track(p, 'antigravity', sid, null, ws.id).path)
       }
     }
-    // Claude sessions written in the last 15 minutes that Orca has not listed yet.
-    for (const r of store.claude.recentInWorkspace(wsPath, now, 15 * 60_000)) {
+    // Claude sessions Orca has not listed: written in the last 15 minutes, or, where Orca lists no
+    // session at all for the folder (its chat conversations and bots), in the last three days.
+    const extraWindow = ws.sessions.length === 0 ? 3 * DAY : 15 * 60_000
+    for (const r of store.claude.recentInWorkspace(wsPath, now, extraWindow)) {
       if (wanted.has(r.sessionId)) continue
       files.add(store.track(r.path, 'claude', r.sessionId, null, ws.id).path)
       for (const sub of store.claude.subagents(r.path, r.sessionId))
         files.add(store.track(sub, 'claude', `${r.sessionId}:${path.basename(sub, '.jsonl')}`, r.sessionId, ws.id).path)
-      if (!ws.extraSessions.has(r.sessionId)) ws.extraSessions.set(r.sessionId, { agent: 'claude', updatedAt: now, title: '' })
+      if (!ws.extraSessions.has(r.sessionId)) ws.extraSessions.set(r.sessionId, { agent: 'claude', updatedAt: 0, title: '' })
     }
     // Antigravity conversations of this folder (and their subagents) from the summaries DB.
     if (brain.size > 0) {
@@ -374,6 +493,13 @@ export class Engine {
       if (!s.agent) s.agent = a.agent
       sessions.set(a.sessionId, s)
     }
+    // Chats and bots have no terminal: a transcript growing right now marks its session working.
+    const inferred = this.inferredWorking(ws)
+    for (const sid of inferred) {
+      const s = sessions.get(sid)
+      if (s) s.working = true
+    }
+    const inferredInScope = [...inferred].filter((sid) => sel === 'all' || sid === sel).length
 
     // Files by session.
     const filesBySession = new Map<string, TrackedFile[]>()
@@ -448,9 +574,53 @@ export class Engine {
     const rates = computeStreamRates(
       allStates,
       now,
-      working.length,
+      working.length + inferredInScope,
       workingSince
     )
+
+    // Remote: estimates from the agents' terminals (no transcript is reachable there).
+    type Est = { agent: LiveAgent; kind: string; tr: TerminalRate }
+    const est: Est[] = []
+    if (ws.isRemote)
+      for (const a of sel === 'all' ? ws.agents : ws.agents.filter((x) => x.sessionId === sel)) {
+        const tr = this.termRateFor(ws, a)
+        if (tr) est.push({ agent: a, kind: agentKind(a.agent) ?? (a.agent || 'agent'), tr })
+      }
+    const estRate = (list: Est[]): number | null => {
+      let sum = 0
+      let any = false
+      for (const e of list) {
+        const r = e.tr.rate(now)
+        if (r !== null) {
+          sum += r
+          any = true
+        }
+      }
+      return any ? sum : null
+    }
+    const newestTurn = (list: Est[]): TermTurn | null => {
+      let best: TermTurn | null = null
+      for (const e of list) {
+        const t = e.tr.lastTurn()
+        if (t && (!best || t.endMs > best.endMs)) best = t
+      }
+      return best
+    }
+    if (est.length) {
+      const liveTps = estRate(est)
+      const lastTps = turnTps(newestTurn(est))
+      const peaks = est.flatMap((e) => e.tr.allTurns().map((t) => turnTps(t) ?? 0))
+      rates.peak = rates.peak ?? (peaks.length ? Math.max(...peaks) : null)
+      rates.lastTurnTps = rates.lastTurnTps ?? lastTps
+      if (working.length > 0) {
+        rates.mode = 'LIVE'
+        rates.tps = liveTps
+        rates.live = liveTps ?? 0
+      } else if (rates.lastTurnTps !== null) {
+        rates.mode = 'LAST_TURN'
+        rates.tps = rates.lastTurnTps
+      }
+    }
 
     // Context and quota from the most recent stream.
     let latest: TrackedFile | null = null
@@ -470,11 +640,12 @@ export class Engine {
         let newest: TrackedFile | null = null
         for (const f of a.files) if (!newest || f.tail.lastEventMs > newest.tail.lastEventMs) newest = f
         const subRows: SnapSub[] = subs.slice(0, 4).map((f) => ({ m: clip(f.tail.model, 64), out: totalsOf(f).out, tps: round1(combinedSpeed(statesOf(f), now)) }))
-        const lastTurn = newest ? turnSpeed(statesOf(newest)) : null
+        const mine = est.filter((e) => e.kind === a.k)
+        const lastTurn = newest ? turnSpeed(statesOf(newest)) : mine.length ? turnTps(newestTurn(mine)) : null
         return {
           k: a.k,
           m: clip(newest?.tail.model ?? '', 64),
-          tps: a.files.length ? round1(combinedSpeed(a.files.flatMap(statesOf), now)) : null,
+          tps: a.files.length ? round1(combinedSpeed(a.files.flatMap(statesOf), now)) : mine.length ? round1(estRate(mine)) : null,
           last: round1(lastTurn),
           b: a.b ? toTuple(a.b) : null,
           g: a.g,
@@ -495,6 +666,10 @@ export class Engine {
           if (!l) filesForRow.set(key, (l = []))
           l.push(f)
         }
+    const estForSession = (id: string): number | null => {
+      const mine = est.filter((e) => e.agent.sessionId === id)
+      return mine.length ? round1(estRate(mine)) : null
+    }
     const allSessions = [...sessions.values()]
     const sessionRows: SnapSession[] = allSessions
       .map((s) => {
@@ -507,7 +682,7 @@ export class Engine {
           id: s.id,
           k: agentKind(s.agent) ?? (s.agent || 'agent'),
           t: clip((s.title || '').replace(/\s+/g, ' ').trim(), 96, 32),
-          tps: main ? round1(combinedSpeed(statesOf(main), now)) : null,
+          tps: main ? round1(combinedSpeed(statesOf(main), now)) : estForSession(s.id),
           g: files.length ? grossTotal(t) : s.apiTotal,
           u: Math.max(s.updatedAt, fileUpdated),
           w: s.working
@@ -524,6 +699,11 @@ export class Engine {
       for (const st of statesOf(f))
         for (const e of st.steps(now))
           if (e.out > 0) rawSteps.push({ start: e.tStartMs, end: e.tEndMs, out: e.out, agentIdx: aIdx, coarse: e.coarse ? 1 : 0 })
+    }
+    // Remote turns read from terminals: one coarse bar per turn.
+    for (const e of est) {
+      const aIdx = agentIdxByKind.get(e.kind) ?? -1
+      for (const t of e.tr.allTurns()) if (t.out > 0 && t.endMs > t.startMs) rawSteps.push({ start: t.startMs, end: t.endMs, out: t.out, agentIdx: aIdx, coarse: 1 })
     }
     rawSteps.sort((a, b) => a.end - b.end || a.start - b.start)
     const liveSteps = rawSteps.filter((x) => x.end > now - ACTIVE_MS)
@@ -558,7 +738,7 @@ export class Engine {
       sparkKind: rates.sparkKind,
       stepsBase,
       steps: stepTuples,
-      working: working.length,
+      working: working.length + inferredInScope,
       b: toTuple(scopeB),
       g: scopeG,
       ctx: latest && latest.tail.contextTokens > 0 ? [latest.tail.contextTokens, latest.tail.contextWindow] : null,

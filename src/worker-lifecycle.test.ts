@@ -286,7 +286,7 @@ describe('Worker lifecycle, policies and backfill', () => {
     const m = JSON.parse(fs.readFileSync(path.join(root, 'orca-plugin.json'), 'utf8'))
     assert.equal(m.contributes.events, undefined)
     assert.equal(m.contributes.statusBarItems, undefined)
-    assert.deepEqual(m.capabilities.map((x: { kind: string }) => x.kind).sort(), ['agent:read', 'history:read', 'storage:own', 'workspace:read'])
+    assert.deepEqual(m.capabilities.map((x: { kind: string }) => x.kind).sort(), ['agent:read', 'history:read', 'storage:own', 'terminal:read', 'workspace:read'])
     const forbidden = new Set(['net', 'http', 'https', 'tls', 'dgram', 'child_process', 'worker_threads'])
     const tsMod = await import('typescript').catch(() => null)
     const specPattern = /(?:from\s+|import\s*\(\s*|require\s*\(\s*|process\.getBuiltinModule\s*\(\s*)['"]([^'"]+)['"]/g

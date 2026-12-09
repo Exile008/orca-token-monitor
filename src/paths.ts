@@ -80,7 +80,7 @@ export function openWithin(target: string, roots: readonly string[]): { fd: numb
   try {
     const opened = fs.fstatSync(fd)
     const named = fs.lstatSync(real)
-    if (named.isFile() && opened.isFile() && opened.dev === named.dev && opened.ino === named.ino) return { fd, real }
+    if (named.isFile() && opened.isFile() && sameDevice(opened.dev, named.dev) && opened.ino === named.ino) return { fd, real }
   } catch {
     /* fall through: refuse */
   }
@@ -90,6 +90,32 @@ export function openWithin(target: string, roots: readonly string[]): { fd: numb
     /* ignore */
   }
   return null
+}
+
+/**
+ * Windows reports `dev: 0` from `lstat` on some volumes (the system drive in particular) while
+ * `fstat` on the same file gives the volume serial; the inode (file index) still identifies the
+ * file, so an unknown device on either side is not a mismatch there.
+ */
+export function sameDevice(a: number, b: number, platform: NodeJS.Platform = process.platform): boolean {
+  return a === b || (platform === 'win32' && (a === 0 || b === 0))
+}
+
+/**
+ * A comparable form of an absolute path: forward slashes, no trailing slash and, on Windows,
+ * case-folded (`D:\a\B` and `d:/a/b/` compare equal there).
+ */
+export function pathKey(p: string, platform: NodeJS.Platform = process.platform): string {
+  if (platform !== 'win32') return p.replace(/\/+$/, '') || '/'
+  const k = p.replace(/[\\/]+/g, '/').replace(/\/+$/, '')
+  return (/^[A-Za-z]:$/.test(k) ? k + '/' : k || '/').toLowerCase()
+}
+
+/** True when `child` is `root` or lies under it, comparing path keys at segment boundaries. */
+export function pathWithin(child: string, root: string, platform: NodeJS.Platform = process.platform): boolean {
+  const c = pathKey(child, platform)
+  const r = pathKey(root, platform)
+  return c === r || c.startsWith(r.endsWith('/') ? r : r + '/')
 }
 
 /** `(dev, ino)` of a regular file `target` names (no symlink followed at the leaf), or null. */

@@ -14,7 +14,7 @@ import { codexAdapter, codexIdFromName, CodexParser } from './adapters/codex.ts'
 import { AgyIndex, antigravityAdapter } from './adapters/antigravity.ts'
 import { DedupeGuard, fromTuple, toTuple, zeroBuckets, type Adapter, type AgentKind, type Buckets, type ParserCheckpoint, type StreamParser, type UsageEvent } from './adapters/types.ts'
 import { StreamRates, type RatesCheckpoint } from './streamrates.ts'
-import { isInsideAny, openWithin, relInside } from './paths.ts'
+import { canonicalPath, isInsideAny, openWithin, pathKey, pathWithin, relInside } from './paths.ts'
 
 // ---------------------------------------------------------------------------------------------
 // Roots and the read policy
@@ -27,9 +27,16 @@ export type Roots = {
   agySessions: string
 }
 
+/** Orca's user-data folder when the host does not name it: per-platform Electron `userData`. */
+export function defaultOrcaData(home: string, env: Record<string, string | undefined>, platform: NodeJS.Platform = process.platform): string {
+  if (platform === 'win32') return path.join(env.APPDATA || path.join(home, 'AppData', 'Roaming'), 'orca')
+  if (platform === 'darwin') return path.join(home, 'Library', 'Application Support', 'orca')
+  return path.join(env.XDG_CONFIG_HOME || path.join(home, '.config'), 'orca')
+}
+
 export function defaultRoots(env: Record<string, string | undefined> = process.env): Roots {
-  const home = env.HOME || os.homedir()
-  const orcaData = env.ORCA_USER_DATA_PATH || path.join(home, 'Library', 'Application Support', 'orca')
+  const home = env.HOME || env.USERPROFILE || os.homedir()
+  const orcaData = env.ORCA_USER_DATA_PATH || defaultOrcaData(home, env)
   return {
     home,
     claudeProjects: path.join(home, '.claude', 'projects'),
@@ -234,6 +241,8 @@ export type TrackedFile = {
   opened: boolean
   missing: boolean
   lastGrowthMs: number
+  /** Last time the file grew after it was first read (an append seen live, never the attach read). */
+  liveGrowthMs: number
   lastIdentityCheckMs: number
   skippedOversize: number
   lastSeenMs: number
@@ -368,19 +377,23 @@ export class ClaudeIndex {
       if (fs.existsSync(hit)) return this.remember(sessionId, hit)
       this.byId.delete(sessionId) // the file is gone: forget it
     }
+    const roots = this.projectRoots(now)
     if (wsPath) {
-      const fast = path.join(this.roots.claudeProjects, claudeSlug(wsPath), sessionId + '.jsonl')
-      if (fs.existsSync(fast)) return this.remember(sessionId, fast)
+      for (const root of roots) {
+        const fast = path.join(root, claudeSlug(wsPath), sessionId + '.jsonl')
+        if (fs.existsSync(fast)) return this.remember(sessionId, fast)
+      }
     }
     const missAt = this.misses.get(sessionId)
     if (missAt !== undefined && now - missAt < 30_000) return null
-    for (const d of listDir(this.roots.claudeProjects, this.dirs, this.roots)) {
-      const p = path.join(this.roots.claudeProjects, d, sessionId + '.jsonl')
-      if (fs.existsSync(p)) {
-        this.misses.delete(sessionId)
-        return this.remember(sessionId, p)
+    for (const root of roots)
+      for (const d of listDir(root, this.dirs, this.roots)) {
+        const p = path.join(root, d, sessionId + '.jsonl')
+        if (fs.existsSync(p)) {
+          this.misses.delete(sessionId)
+          return this.remember(sessionId, p)
+        }
       }
-    }
     this.misses.set(sessionId, now)
     if (this.misses.size > 512) this.misses.clear()
     return null
@@ -398,27 +411,67 @@ export class ClaudeIndex {
    * Sessions in the workspace's slug folder written to in the last `withinMs` that Orca has not
    * listed yet; each is confirmed by the `cwd` of its first line.
    */
-  recentInWorkspace(wsPath: string, now: number, withinMs: number): { sessionId: string; path: string }[] {
-    const dir = path.join(this.roots.claudeProjects, claudeSlug(wsPath))
-    const out: { sessionId: string; path: string }[] = []
-    const root = wsPath.replace(/\/+$/, '')
-    for (const name of listDir(dir, this.dirs, this.roots)) {
-      if (!name.endsWith('.jsonl')) continue
-      const p = path.join(dir, name)
-      let st: fs.Stats
-      try {
-        st = fs.statSync(p)
-      } catch {
-        continue
+  recentInWorkspace(wsPath: string, now: number, withinMs: number, max = 8): { sessionId: string; path: string }[] {
+    const candidates: { sessionId: string; path: string; mtimeMs: number }[] = []
+    const seen = new Set<string>()
+    for (const root of this.projectRoots(now)) {
+      const dir = path.join(root, claudeSlug(wsPath))
+      for (const name of listDir(dir, this.dirs, this.roots)) {
+        if (!name.endsWith('.jsonl') || seen.has(name)) continue
+        const p = path.join(dir, name)
+        let st: fs.Stats
+        try {
+          st = fs.statSync(p)
+        } catch {
+          continue
+        }
+        if (now - st.mtimeMs > withinMs) continue
+        seen.add(name)
+        candidates.push({ sessionId: name.slice(0, -6), path: p, mtimeMs: st.mtimeMs })
       }
-      if (now - st.mtimeMs > withinMs) continue
-      const head = readHead(p, this.roots, 64 * 1024)
+    }
+    // Newest first, so the cap keeps the conversations that matter.
+    candidates.sort((a, b) => b.mtimeMs - a.mtimeMs)
+    const out: { sessionId: string; path: string }[] = []
+    for (const c of candidates) {
+      const head = readHead(c.path, this.roots, 64 * 1024)
       const cwd = head ? firstCwd(head) : null
-      if (!cwd || !(cwd === root || cwd.startsWith(root + '/'))) continue
-      out.push({ sessionId: name.slice(0, -6), path: p })
-      if (out.length >= 8) break
+      if (!cwd || !pathWithin(cwd, wsPath)) continue
+      out.push({ sessionId: c.sessionId, path: c.path })
+      if (out.length >= max) break
     }
     return out
+  }
+
+  private profileRoots: { at: number; list: string[] } = { at: 0, list: [] }
+
+  /**
+   * The Claude projects folders to search: `~/.claude/projects`, then each Orca-managed Claude
+   * account's (`<orcaData>/claude-profiles/<id>/home/projects`, used by Orca's chats, bots and
+   * account switching) whose physical folder differs. Re-listed at most once a minute.
+   */
+  projectRoots(now: number): string[] {
+    if (this.profileRoots.at && now - this.profileRoots.at < 60_000) return this.profileRoots.list
+    const list = [this.roots.claudeProjects]
+    const seen = new Set<string>()
+    const main = canonicalPath(this.roots.claudeProjects, false)
+    if (main) seen.add(pathKey(main))
+    const base = path.join(this.roots.orcaData, 'claude-profiles')
+    for (const id of listDir(base, this.dirs, this.roots).slice(0, 32)) {
+      const p = path.join(base, id, 'home', 'projects')
+      if (!isAllowedPath(p, this.roots)) continue
+      let real: string | null = null
+      try {
+        if (fs.statSync(p).isDirectory()) real = canonicalPath(p, false)
+      } catch {
+        real = null
+      }
+      if (!real || seen.has(pathKey(real))) continue
+      seen.add(pathKey(real))
+      list.push(p)
+    }
+    this.profileRoots = { at: now, list }
+    return list
   }
 }
 
@@ -631,6 +684,7 @@ export class FileStore {
       opened: false,
       missing: false,
       lastGrowthMs: 0,
+      liveGrowthMs: 0,
       lastIdentityCheckMs: 0,
       skippedOversize: 0,
       lastSeenMs: this.now(),
@@ -853,6 +907,7 @@ export class FileStore {
       return false
     }
     f.missing = false
+    const wasOpened = f.opened
     if (!f.opened) this.openFile(f, fd, st, now)
     else if (opts.identityCheck || now - f.lastIdentityCheckMs >= 10_000) {
       f.lastIdentityCheckMs = now
@@ -895,6 +950,7 @@ export class FileStore {
     f.skippedOversize += res.skippedOversize
     if (st.size !== f.size) {
       f.lastGrowthMs = now
+      if (wasOpened && st.size > f.size) f.liveGrowthMs = now
       this.pool.grew(f.path, now)
     }
     f.size = st.size

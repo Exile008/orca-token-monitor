@@ -224,7 +224,7 @@ describe('v2.0 scanner, typography, chart, security & zero-jargon gates', () => 
         '131k'
       ],
       backfill: ['≈ 21k (900 think)', '≈ 3.1k', '≈ 1.90M', '≈ 1.96M', '≈ 5.38M tok (81%) · +2 subagents'],
-      remote: ['Remote workspace', 'Live transcript speeds require local files; showing Orca session totals only.', '1.25M', '1.00M']
+      remote: ['Remote workspace', 'Transcripts stay on the remote host: speeds are estimated from Claude Code’s terminal status line, and token totals come from Orca only.', '1.25M', '1.00M']
     }
 
     const fixtures: Record<string, TelemetrySnapshot> = {

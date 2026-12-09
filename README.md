@@ -38,7 +38,24 @@ Requires Orca 1.4.259 or newer (`history:read` arrived in 1.4.259; Host API 1.10
 | By agent | One row per agent: model, speed, share of tokens; click an agent to highlight its requests on the chart, or expand details and subagents |
 | Sessions | Expandable table adapting columns from 220 px up to two-column wide sidebars; click or press Enter on a row to filter to that session |
 
-Remote (SSH / runtime) workspaces show Orca's session totals only, with a callout. Agents without a
+**Orca chats and bots.** Conversations that run without a terminal (Orca's chat panel, bots under
+`~/.orca/bots/<name>`, bot conversation keys `person:<folder>:<bot>:<account>`) are tracked like any
+other session: their folder workspace is resolved, Claude transcripts written there are found even
+when Orca's session history lists none (newest 8 from the last three days), and a transcript that is
+growing live counts as a working agent (`agents.list` never reports these), so the hero shows `LIVE`
+while the chat replies. Transcripts of Orca-managed Claude accounts
+(`<orcaData>/claude-profiles/<id>/home/projects`) are searched too.
+
+**Remote workspaces** (SSH targets and paired Orca servers, `ssh:…` / `runtime:…` host ids) keep their
+transcripts on the other machine. There the panel estimates live and last-turn speed from each
+working agent's terminal (`terminal.read`, at most once a second per terminal, newest 30 lines):
+Claude Code's status line (`✻ Thinking… (12s · ↓ 1.2k tokens · esc to interrupt)`) gives the
+turn's running output count. Finished turns appear as coarse bars on the chart. Counts are rounded
+by Claude Code, so remote speeds are estimates; token totals come from Orca only, and agents without
+such a status line (Codex, …) show `—`. Only the count and elapsed time are parsed; no terminal text
+is kept.
+
+Agents without a
 local transcript adapter (OpenCode, Cursor, Copilot, Grok, Kimi, Qwen, Gemini CLI, …) show their
 Orca-reported totals and `—` for speed; no speed is ever derived from history totals.
 
@@ -176,8 +193,9 @@ plugin holds itself to a stricter policy, checked by `src/core.test.ts`:
   missing leaf through its parent) and must match at a path-segment boundary, so a symlink cannot
   lead a read outside the roots; the Antigravity database gets the same check. Files are opened with
   `fs.openSync(path, 'r')`, only under `~/.claude/projects`,
-  `~/.codex/sessions` and Orca's user-data folder (`ORCA_USER_DATA_PATH`, or
-  `~/Library/Application Support/orca`), which holds `codex-runtime-home/sessions` and
+  `~/.codex/sessions` and Orca's user-data folder (`ORCA_USER_DATA_PATH`, or the platform default:
+  `%APPDATA%\orca` on Windows, `~/Library/Application Support/orca` on macOS, `~/.config/orca` on
+  Linux), which holds `codex-runtime-home/sessions` and
   `agy-sessions`. Only those top-level folders are trusted; a sub-folder symlinked elsewhere is
   refused. Resolution errors other than a missing path (`ELOOP`, `EACCES`) refuse; a component that
   merely starts with `..` (`..archive`) is fine.
@@ -194,7 +212,11 @@ plugin holds itself to a stricter policy, checked by `src/core.test.ts`:
   `immutable=1`. `SQLITE_BUSY` keeps the previous answer.
 - Orca's own `orca-claude-usage.json` / `orca-codex-usage.json` are never read.
 
-Capabilities: `workspace:read`, `agent:read`, `history:read`, `storage:own`.
+Capabilities: `workspace:read`, `agent:read`, `history:read`, `terminal:read` (remote speed
+estimates only), `storage:own`.
+
+On Windows, `lstat` can report device `0` on the system drive while `fstat` reports the volume
+serial; the descriptor check then compares file indexes only (`sameDevice` in `src/paths.ts`).
 
 ## Environment notes
 

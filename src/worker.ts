@@ -372,6 +372,13 @@ export class TelemetryService {
         }
         if (this.leases.size === 0) break
         this.engine.poll(ws)
+        if (ws.isRemote) {
+          try {
+            await this.engine.pollTerminals(ws)
+          } catch (e) {
+            this.safeLog('terminal estimate failed: ' + errMsg(e))
+          }
+        }
         nextDelay = Math.min(nextDelay, this.cadence(ws))
       }
       if (this.leases.size > 0) {
