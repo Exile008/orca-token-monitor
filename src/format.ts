@@ -61,3 +61,47 @@ const AGENT_LABEL: Record<string, string> = {
   gemini: 'Gemini'
 }
 export const agentLabel = (k: string): string => AGENT_LABEL[k] ?? (k ? k[0].toUpperCase() + k.slice(1) : 'Agent')
+
+export type UiLang = 'en' | 'zh'
+
+export function detectLang(locale: string | null | undefined): UiLang {
+  return typeof locale === 'string' && locale.toLowerCase().startsWith('zh') ? 'zh' : 'en'
+}
+
+/** Code-point middle truncation (`claude-…5-5`) so distinguishing suffixes stay visible. */
+export function midEllipsis(s: string, maxChars = 22): string {
+  const cps = [...s]
+  if (cps.length <= maxChars) return s
+  if (maxChars <= 3) return cps.slice(0, maxChars).join('')
+  const head = Math.ceil((maxChars - 1) / 2)
+  const tail = Math.floor((maxChars - 1) / 2)
+  return cps.slice(0, head).join('') + '…' + cps.slice(cps.length - tail).join('')
+}
+
+/** Compact duration: `6.1s`, `24s`, `2m 05s`, `1h 04m`. */
+export function fmtDuration(ms: number | null | undefined): string {
+  if (ms === null || ms === undefined || !Number.isFinite(ms) || ms < 0) return '—'
+  const sec = ms / 1000
+  if (sec < 10) return sec.toFixed(1) + 's'
+  if (sec < 60) return Math.round(sec) + 's'
+  const m = Math.floor(sec / 60)
+  const remS = Math.round(sec - m * 60)
+  if (m < 60) return remS > 0 ? `${m}m ${String(remS).padStart(2, '0')}s` : `${m}m`
+  const h = Math.floor(m / 60)
+  const remM = m - h * 60
+  return remM > 0 ? `${h}h ${String(remM).padStart(2, '0')}m` : `${h}h`
+}
+
+/** Plain relative age without timers when idle; short and unambiguous. */
+export function fmtAgo(atMs: number, nowMs: number, lang: UiLang = 'en'): string {
+  if (!Number.isFinite(atMs) || atMs <= 0) return '—'
+  const diffSec = Math.max(0, Math.round((nowMs - atMs) / 1000))
+  if (diffSec < 3) return lang === 'zh' ? '刚刚' : 'just now'
+  if (diffSec < 60) return lang === 'zh' ? `${diffSec} 秒前` : `${diffSec}s ago`
+  const m = Math.floor(diffSec / 60)
+  if (m < 60) return lang === 'zh' ? `${m} 分钟前` : `${m}m ago`
+  const h = Math.floor(m / 60)
+  if (h < 24) return lang === 'zh' ? `${h} 小时前` : `${h}h ago`
+  const d = Math.floor(h / 24)
+  return lang === 'zh' ? `${d} 天前` : `${d}d ago`
+}

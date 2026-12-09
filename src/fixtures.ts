@@ -19,9 +19,12 @@ export function baseSnapshot(over: Partial<TelemetrySnapshot> = {}): TelemetrySn
     tps: null,
     live: 0,
     peak: null,
+    lastTurnTps: null,
     gen: null,
     spark: '',
     sparkKind: 'none',
+    stepsBase: 0,
+    steps: [],
     working: 0,
     b: [0, 0, 0, 0, 0],
     g: 0,
@@ -37,15 +40,27 @@ export function baseSnapshot(over: Partial<TelemetrySnapshot> = {}): TelemetrySn
 export const emptySnapshot = (): TelemetrySnapshot => baseSnapshot()
 
 export function liveSnapshot(now = Date.now()): TelemetrySnapshot {
+  const base = now - 108_000
   return baseSnapshot({
     at: now,
     mode: 'LIVE',
     tps: 114.2,
     live: 114.2,
     peak: 182.6,
+    lastTurnTps: 88.1,
     gen: now - 12_000,
     spark: '▁▁▂▃▅▆▇█▆▅▃▂▁▁▂▄▆▇█▇▅▃▂▁',
     sparkKind: 'live-120s',
+    stepsBase: base,
+    steps: [
+      [0, 8_400, 740, 0, 0],
+      [16_000, 12_200, 1_190, 0, 0],
+      [22_000, 9_500, 396, 1, 0],
+      [40_000, 14_800, 2_702, 0, 0],
+      [58_000, 7_600, 318, 1, 0],
+      [71_000, 11_400, 1_240, 0, 0],
+      [88_000, 8_000, 914, 0, 0]
+    ],
     working: 2,
     b: [14_200, 6_170_000, 147_800, 70_100, 3_900],
     g: 6_402_100 + 210_000,
@@ -93,14 +108,23 @@ export function liveSnapshot(now = Date.now()): TelemetrySnapshot {
 }
 
 export function idleSnapshot(now = Date.now()): TelemetrySnapshot {
+  const base = now - 660_000
   return baseSnapshot({
     at: now,
     mode: 'LAST_TURN',
     tps: 88.1,
     live: 0,
     peak: 142.3,
+    lastTurnTps: 88.1,
     spark: '▂▃▅▇█▆▅▃▂▂▃▅▆▇▆▅▄▃▂▂▃▄▅▃',
     sparkKind: 'turn-steps',
+    stepsBase: base,
+    steps: [
+      [0, 6_200, 490, 0, 0],
+      [14_000, 11_000, 1_565, 0, 0],
+      [31_000, 9_400, 828, 0, 0],
+      [48_000, 12_000, 1_012, 0, 0]
+    ],
     b: [9_100, 5_200_000, 120_000, 52_000, 3_900],
     g: 5_381_100,
     ctx: [131_000, 0],

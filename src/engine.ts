@@ -7,7 +7,7 @@ import * as path from 'node:path'
 import { conversationsForWorkspace } from './adapters/antigravity.ts'
 import { codexIdFromName } from './adapters/codex.ts'
 import { addBuckets, grossTotal, toTuple, zeroBuckets, type AgentKind, type Buckets } from './adapters/types.ts'
-import { combinedSpeed, computeStreamRates, scopeTurn, type StreamRates } from './streamrates.ts'
+import { ACTIVE_MS, combinedSpeed, computeStreamRates, scopeTurn, type StreamRates } from './streamrates.ts'
 
 /** A file's rate states: its live state plus, while a backfill runs, the history's. */
 const statesOf = (f: TrackedFile): StreamRates[] => (f.histRates ? [f.rates, f.histRates] : [f.rates])
@@ -16,8 +16,7 @@ function turnSpeed(states: StreamRates[]): number | null {
   return t && t.durMs > 0 ? t.out / Math.max(0.5, t.durMs / 1000) : null
 }
 import { FileStore, fileDegraded, fileTotals, type Roots, type TrackedFile } from './resolver.ts'
-export { agentLabel } from './format.ts'
-import { SNAPSHOT_MAX_BYTES, SNAPSHOT_VERSION, type SnapAgent, type SnapSession, type SnapSub, type TelemetrySnapshot } from './protocol.ts'
+import { SNAPSHOT_MAX_BYTES, SNAPSHOT_VERSION, type SnapAgent, type SnapSession, type SnapSub, type StepTuple, type TelemetrySnapshot } from './protocol.ts'
 
 /** The slice of `orca.host` the engine uses (a stand-in in tests). */
 export type HostLike = { call(method: string, params?: unknown): Promise<unknown> }
@@ -60,11 +59,13 @@ export function agentKind(agent: string | null | undefined): AgentKind | null {
 }
 
 
-/** The workspace path inside an id like `<repoId>::<path>`, when it is absolute. */
+/** The workspace path inside an id like `<repoId>::<path>` or `<repoId>::<path>::workspace:<uuid>`. */
 export function pathFromWorkspaceId(id: string): string | null {
-  const i = id.lastIndexOf('::')
-  const tail = i >= 0 ? id.slice(i + 2) : id
-  return tail.startsWith('/') ? tail : null
+  const parts = id.split('::')
+  for (let i = parts.length - 1; i >= 0; i--) {
+    if (parts[i].startsWith('/')) return parts[i]
+  }
+  return null
 }
 
 export function matchWorkspaceRow(rows: readonly WsRow[], id: string): WsRow | null {
@@ -319,13 +320,13 @@ export class Engine {
   // -------------------------------------------------------------------------------------------
   // Snapshot
 
-  snapshot(wsId: string | null, sel: string, rev: number): TelemetrySnapshot {
+  snapshot(wsId: string | null, sel: string, rev: number, publicWsId?: string | null): TelemetrySnapshot {
     const now = this.clock()
     const ws = wsId ? this.workspaces.get(wsId) : undefined
     const base: TelemetrySnapshot = {
       v: SNAPSHOT_VERSION,
       rev,
-      ws: wsId,
+      ws: publicWsId !== undefined ? publicWsId : wsId,
       sel,
       at: now,
       isRemote: ws?.isRemote ?? false,
@@ -335,9 +336,12 @@ export class Engine {
       tps: null,
       live: 0,
       peak: null,
+      lastTurnTps: null,
       gen: null,
       spark: '',
       sparkKind: 'none',
+      stepsBase: 0,
+      steps: [],
       working: 0,
       b: [0, 0, 0, 0, 0],
       g: 0,
@@ -440,8 +444,9 @@ export class Engine {
 
     const working = (sel === 'all' ? ws.agents : ws.agents.filter((a) => a.sessionId === sel)).filter((a) => a.state === 'working')
     const workingSince = working.length ? Math.min(...working.map((a) => a.stateStartedAt || now)) : null
+    const allStates = scopeFiles.flatMap(statesOf)
     const rates = computeStreamRates(
-      scopeFiles.flatMap(statesOf),
+      allStates,
       now,
       working.length,
       workingSince
@@ -510,6 +515,35 @@ export class Engine {
       })
       .sort((a, b) => Number(b.w) - Number(a.w) || b.u - a.u)
 
+    const agentIdxByKind = new Map<string, number>()
+    agentRows.forEach((a, idx) => agentIdxByKind.set(a.k, idx))
+    type RawStep = { start: number; end: number; out: number; agentIdx: number; coarse: number }
+    const rawSteps: RawStep[] = []
+    for (const f of scopeFiles) {
+      const aIdx = agentIdxByKind.get(f.agent) ?? -1
+      for (const st of statesOf(f))
+        for (const e of st.steps(now))
+          if (e.out > 0) rawSteps.push({ start: e.tStartMs, end: e.tEndMs, out: e.out, agentIdx: aIdx, coarse: e.coarse ? 1 : 0 })
+    }
+    rawSteps.sort((a, b) => a.end - b.end || a.start - b.start)
+    const liveSteps = rawSteps.filter((x) => x.end > now - ACTIVE_MS)
+    let pickedSteps: RawStep[]
+    if (liveSteps.length > 0) {
+      pickedSteps = liveSteps.slice(-24)
+    } else {
+      const turn = scopeTurn(allStates)
+      const turnSteps = turn ? rawSteps.filter((x) => x.end >= turn.startMs && x.end <= turn.endMs) : rawSteps
+      pickedSteps = (turnSteps.length ? turnSteps : rawSteps).slice(-24)
+    }
+    const stepsBase = pickedSteps.length ? Math.round(Math.min(...pickedSteps.map((x) => x.start))) : 0
+    const stepTuples: StepTuple[] = pickedSteps.map((x) => [
+      Math.max(0, Math.round(x.start - stepsBase)),
+      Math.max(1, Math.round(x.end - x.start)),
+      Math.max(0, Math.round(x.out)),
+      x.agentIdx,
+      x.coarse
+    ])
+
     const snap: TelemetrySnapshot = {
       ...base,
       degraded: scopeFiles.some(fileDegraded),
@@ -518,9 +552,12 @@ export class Engine {
       tps: round1(rates.tps),
       live: round1(rates.live) ?? 0,
       peak: round1(rates.peak),
+      lastTurnTps: round1(rates.lastTurnTps),
       gen: rates.generatingSinceMs,
       spark: rates.spark,
       sparkKind: rates.sparkKind,
+      stepsBase,
+      steps: stepTuples,
       working: working.length,
       b: toTuple(scopeB),
       g: scopeG,
@@ -572,6 +609,8 @@ function clipJson(v: string, maxBytes: number): string {
  * The final check is on the complete serialized snapshot.
  */
 export function fitSnapshot(s: TelemetrySnapshot): TelemetrySnapshot {
+  if (s.agents.length > 8) s.agents = s.agents.slice(0, 8)
+  if (s.sessions.length > 20) s.sessions = s.sessions.slice(0, 20)
   for (const a of s.agents) {
     a.k = clip(a.k, 32)
     a.m = clip(a.m, 64)
@@ -582,14 +621,49 @@ export function fitSnapshot(s: TelemetrySnapshot): TelemetrySnapshot {
     x.t = clip(x.t, 96, 32)
   }
   s.spark = clip(s.spark, 96)
+  const rebaseSteps = () => {
+    if (!s.steps.length) {
+      s.stepsBase = 0
+      return
+    }
+    let minOff = s.steps[0][0]
+    for (const st of s.steps) if (st[0] < minOff) minOff = st[0]
+    if (minOff > 0) {
+      s.stepsBase += minOff
+      for (const st of s.steps) st[0] -= minOff
+    }
+  }
+  const clampStepAgents = () => {
+    for (const st of s.steps) if (st[3] >= s.agents.length) st[3] = -1
+  }
+  if (s.steps.length > 24) {
+    s.steps = s.steps.slice(-24)
+    rebaseSteps()
+  }
+  clampStepAgents()
   const size = () => jsonBytes(s)
+  if (size() <= SNAPSHOT_MAX_BYTES) return s
   while (size() > SNAPSHOT_MAX_BYTES && s.sessions.length > 3) s.sessions = s.sessions.slice(0, s.sessions.length - 2)
+  if (size() > SNAPSHOT_MAX_BYTES && s.steps.length > 8) {
+    s.steps = s.steps.slice(-8)
+    rebaseSteps()
+  }
   if (size() > SNAPSHOT_MAX_BYTES) for (const a of s.agents) a.subs = a.subs.slice(0, 1)
   if (size() > SNAPSHOT_MAX_BYTES) for (const x of s.sessions) x.t = clip(x.t, 24, 12)
   if (size() > SNAPSHOT_MAX_BYTES) for (const a of s.agents) a.m = clip(a.m, 24)
-  while (size() > SNAPSHOT_MAX_BYTES && s.agents.length > 1) s.agents = s.agents.slice(0, -1)
+  if (size() > SNAPSHOT_MAX_BYTES && s.steps.length > 0) {
+    s.steps = []
+    s.stepsBase = 0
+  }
+  while (size() > SNAPSHOT_MAX_BYTES && s.agents.length > 1) {
+    s.agents = s.agents.slice(0, -1)
+    clampStepAgents()
+  }
   while (size() > SNAPSHOT_MAX_BYTES && s.sessions.length > 0) s.sessions = s.sessions.slice(0, -1)
-  if (size() > SNAPSHOT_MAX_BYTES) s.agents = []
+  if (size() > SNAPSHOT_MAX_BYTES) {
+    s.agents = []
+    clampStepAgents()
+  }
   if (size() > SNAPSHOT_MAX_BYTES) s.spark = ''
   // Last resort: the identity fields themselves (escaped control characters can inflate them).
   if (size() > SNAPSHOT_MAX_BYTES) s.sel = clipJson(s.sel, 256)

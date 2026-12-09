@@ -22,18 +22,7 @@ export function addBuckets(into: Buckets, b: Buckets): Buckets {
   return into
 }
 
-export function sumBuckets(...list: Buckets[]): Buckets {
-  const r = zeroBuckets()
-  for (const b of list) addBuckets(r, b)
-  return r
-}
-
 export const grossTotal = (b: Buckets): number => b.inFresh + b.cacheRead + b.cacheWrite + b.out
-export const inputContext = (b: Buckets): number => b.inFresh + b.cacheRead + b.cacheWrite
-export function cacheHitRate(b: Buckets): number | null {
-  const denom = b.inFresh + b.cacheRead + b.cacheWrite
-  return denom > 0 ? b.cacheRead / denom : null
-}
 export const toTuple = (b: Buckets): BucketTuple => [b.inFresh, b.cacheRead, b.cacheWrite, b.out, b.think]
 export const fromTuple = (t: readonly number[] | undefined | null): Buckets =>
   Array.isArray(t) && t.length >= 5

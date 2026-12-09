@@ -3,7 +3,7 @@
   "id": "token-monitor",
   "publisher": "ccyet",
   "name": "Token Monitor",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Low-overhead session throughput and multi-agent token telemetry for the active workspace.",
   "license": "MIT",
   "repository": "https://github.com/ccyet/orca-token-monitor",
@@ -19,8 +19,8 @@
         "id": "token-monitor",
         "title": "Token Monitor",
         "icon": "gauge",
-        "entry": "src/panel.tsx",
-        "ui": "components"
+        "entry": "src/panel.html",
+        "ui": "html"
       }
     ]
   },

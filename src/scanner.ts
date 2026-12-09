@@ -71,17 +71,26 @@ export function newCursor(offset = 0): ScanCursor {
   }
 }
 
-export function resetCursor(cur: ScanCursor, offset = 0): void {
-  cur.committed = offset
-  cur.searchedUpTo = offset
-  cur.pendingStart = -1
-  cur.pendingNeedle = 0
-  cur.pendingOversize = false
-  cur.pendingEnd = -1
-  cur.backPos = -1
-  cur.backFrom = -1
-  cur.nlFreeTo = -1
-  cur.nlFreeAt = -1
+/**
+ * Last 0x0A in `view[0..upto)`, or -1. Probes the final 512 bytes directly (one call on normal
+ * lines), then steps backward in 4 KiB windows using forward `indexOf` (~10x faster on huge lines).
+ */
+export function lastNewline(view: Buffer, upto = view.length): number {
+  let end = Math.min(upto, view.length)
+  if (end <= 0) return -1
+  const tailStart = end > 512 ? end - 512 : 0
+  const quick = view.subarray(tailStart, end).lastIndexOf(NL)
+  if (quick >= 0 || tailStart === 0) return quick >= 0 ? tailStart + quick : -1
+  end = tailStart
+  while (end > 0) {
+    const start = end > 4096 ? end - 4096 : 0
+    const sub = view.subarray(start, end)
+    let last = -1
+    for (let i = sub.indexOf(NL); i >= 0; i = sub.indexOf(NL, i + 1)) last = i
+    if (last >= 0) return start + last
+    end = start
+  }
+  return -1
 }
 
 export class NeedleScanner {
@@ -219,8 +228,9 @@ export class NeedleScanner {
         if (best < 0) break
 
         // Line start: last newline before the hit, never earlier than `committed`.
+        // When `from > 0`, `from - 1` is already a newline, so short gaps need no subarray allocation.
         let lineStart: number
-        const rs = best > 0 ? view.lastIndexOf(NL, best - 1) : -1
+        const rs = best <= 0 ? -1 : best - from <= 2048 ? view.lastIndexOf(NL, best - 1) : lastNewline(view, best)
         if (rs >= 0) lineStart = chunkStart + rs + 1
         else if (chunkStart <= cur.committed) lineStart = cur.committed
         else if (cur.nlFreeAt === cur.committed && cur.nlFreeTo >= chunkStart) lineStart = cur.committed
@@ -286,7 +296,7 @@ export class NeedleScanner {
       }
 
       // No more hits in this chunk: commit through its last newline.
-      const lastNl = view.lastIndexOf(NL)
+      const lastNl = lastNewline(view)
       if (lastNl >= 0 && chunkStart + lastNl + 1 > cur.committed) cur.committed = chunkStart + lastNl + 1
       pos = chunkEnd
       cur.searchedUpTo = Math.max(cur.committed, chunkEnd - overlap)
@@ -374,7 +384,7 @@ export class NeedleScanner {
       const n = read(aux, 0, hi - lo, lo)
       if (n <= 0) return floor
       res.bytesRead += n
-      const i = aux.subarray(0, n).lastIndexOf(NL)
+      const i = lastNewline(aux.subarray(0, n))
       if (i >= 0) return lo + i + 1
       hi = lo
     }
@@ -431,9 +441,4 @@ export function hashString(s: string): number {
     h2 ^= h2 >>> 15
   }
   return (h1 >>> 0) * 0x100000 + ((h2 >>> 0) & 0xfffff)
-}
-
-/** Reads `len` ASCII bytes at `buf[start..]` as a string (only for ASCII fields of a complete line). */
-export function asciiSlice(buf: Buffer, start: number, end: number): string {
-  return buf.toString('latin1', start, end)
 }

@@ -1,8 +1,9 @@
 # Token Monitor
 
 An Orca right-sidebar panel that shows, for the focused workspace, how fast your agents are
-generating and where the tokens went: live output tok/s, a 2-minute sparkline, canonical token
-buckets, context occupancy, a per-agent breakdown (with subagents) and the workspace's sessions.
+generating and where the tokens went: live output tok/s, an interactive recent-requests rate chart,
+canonical token buckets, context occupancy, a per-agent breakdown (with subagents) and the
+workspace's sessions.
 
 It reads the agents' own transcript files on this computer, incrementally, and costs nothing while
 the panel is closed.
@@ -18,7 +19,6 @@ orca plugin install ccyet/orca-token-monitor
 ```sh
 orca plugin types .        # writes .orca/types for the editor
 orca plugin validate .
-orca plugin check .        # renders the five scenarios in src/panel.check.ts
 orca plugin test .
 orca plugin dev load .     # then approve the printed fingerprint
 ```
@@ -30,11 +30,11 @@ Requires Orca 1.4.259 or newer (`history:read` arrived in 1.4.259; Host API 1.10
 
 | Section | Content |
 | :-- | :-- |
-| Top bar | Session picker (`All sessions` or one session), working-agent count, `stale` while the panel shows its last saved snapshot |
-| Hero | Output tok/s with a `LIVE` / `LAST TURN` / `IDLE` badge, "Generating · 12s" while an agent works, peak step speed, 24-glyph sparkline |
-| Token summary | Output (thinking share), fresh input, cache read, cache write, cache hit %, gross total, Codex quota; context occupancy bar when the window is known |
-| By agent | One row per agent: model, speed, share of tokens; details and subagents in a closed `Collapsible` |
-| Sessions | Collapsed table; Enter or double-click selects a session |
+| Top bar | Session picker (`All sessions` or one session), working-agent count, `stale` while showing the last saved snapshot, text size (`A-` / `A` / `A+`) and `Copy` (Markdown summary) |
+| Rate & chart | Output tok/s (`LIVE` / `LAST TURN` / `IDLE`), generating duration, peak and average reference lines, and an area-proportional request rate chart (width = duration, height = tok/s, area = output tokens; hover or use `←` / `→` to inspect any request; click the main rate to hide or show details) |
+| Token summary | Separate input and output proportion bars, output (thinking share), fresh input, cache read, cache write, cache hit %, gross total, Codex quota; context occupancy bar when the window is reported |
+| By agent | One row per agent: model, speed, share of tokens; click an agent to highlight its requests on the chart, or expand details and subagents |
+| Sessions | Expandable table adapting columns from 220 px up to two-column wide sidebars; click or press Enter on a row to filter to that session |
 
 Remote (SSH / runtime) workspaces show Orca's session totals only, with a callout. Agents without a
 local transcript adapter (OpenCode, Cursor, Copilot, Grok, Kimi, Qwen, Gemini CLI, …) show their
@@ -43,16 +43,20 @@ Orca-reported totals and `—` for speed; no speed is ever derived from history 
 ## Architecture
 
 ```
-panel.tsx ──plugin.request('telemetry.attach')──▶ worker.ts  (lease held 95 s, reissued at once)
-          ──plugin.request('telemetry.select')──▶            (instant cached snapshot)
-          ──plugin.request('telemetry.poke')────▶            (workspace / agent hints from orca.on)
-          ◀──panels.post('telemetry.snapshot')──             (≤ 20 in any rolling 10 s, latest wins, ≤ 4,096 B)
+panel.html / panel-client.ts ──plugin.request('telemetry.attach')──▶ worker.ts  (95 s lease)
+                             ──plugin.request('telemetry.select')──▶            (instant cached snapshot)
+                             ──plugin.request('telemetry.poke')────▶            (workspace / agent hints)
+                             ◀──panels.post('telemetry.snapshot')──             (≤ 20 / 10 s, ≤ 4,096 B)
 
-worker.ts   lease manager, tick loop (1 s working / 2 s recent / 10 s idle), rolling post ledger,
-            serialized checkpoint writes
+panel.html  theme-integrated CSS, 4 px integer text-size presets (12 / 13 / 15 px), @container tiers
+viewmodel.ts pure scope validation, formatting, width tiers, chart bar geometry and Markdown export
+view.ts     pure VNode tree (tag/attribute whitelist, zero innerHTML) and canvas draw commands
+dom.ts      in-place DOM patcher (preserves focus) and fractional-DPR canvas renderer
+worker.ts   lease manager, tick loop (350 ms working / 1–2 s recent / 10 s idle / 30 s long-idle),
+            rolling post ledger, serialized checkpoint writes
 engine.ts   Host API discovery (workspace.list, agents.list, agent.listSessions) and snapshot build
 resolver.ts session → file resolution, FD pool (≤ 16), attach-at-EOF + backfill slices, checkpoints
-scanner.ts  needle-first raw-byte scanner (≥ 1 GB/s; 2.1–2.2 GB/s on a 103 MB real transcript);
+scanner.ts  needle-first raw-byte scanner (2.4–5.2 GB/s warm on 100 MB transcripts);
             every read (chunks, newline searches, long-line copies) counts against one byte +
             deadline budget and resumes mid-record
 paths.ts    realpath segment containment for files, folder listings and the Antigravity DB, and
@@ -70,17 +74,23 @@ protocol.ts the typed panel ↔ worker contract and snapshot shape
 
 - The manifest has **no `contributes.events` and no status bar item**, so nothing starts the worker
   while the panel is closed.
-- While the panel is open it keeps one `telemetry.attach` request in flight; that keeps Orca's idle
-  reaper away. When the panel closes, the request's signal aborts and the worker immediately stops
-  its timers and backfill, saves checkpoints and closes every file descriptor. Orca reaps the
-  process five minutes later; reopening within that window is warm.
+- While the panel is visible it keeps one `telemetry.attach` request in flight; that keeps Orca's
+  idle reaper away. When the panel closes—or stays hidden for 60 s while the window is minimized or
+  occluded—the lease is released so the worker immediately stops its timers and backfill, saves
+  checkpoints and closes every file descriptor, allowing Orca to reap the worker process five
+  minutes later. When the page becomes visible again it reattaches at once.
 - If the worker dies, `telemetry.attach` rejects and the panel retries after 250 ms, 1 s, then
   every 4 s.
 - The panel shows a cached or persisted snapshot only when its workspace **and** selected session
   match the current selection, and only after a full runtime shape check; otherwise it shows the
   loading skeleton until the matching snapshot arrives.
-- First paint on reopen comes from the `lastSnapshot.v1` atom (`persist: 'workspace'`, written at
-  most every 15 s, on working → idle and on session switch), so no worker round trip is needed.
+- First paint on reopen comes from workspace-keyed `orca.storage` (`snap.v2:<ws>`, mirrored into
+  `localStorage` when available and capped to the 8 most recent workspaces), so no worker round trip
+  is needed.
+- Typography follows three independent axes: Orca's UI zoom scales the whole frame naturally, the
+  in-panel `A- / A / A+` control picks an integer 4 px grid preset (`12 / 13 / 15 px`), and
+  `editor.readTypography` supplies the user's monospace font family for tabular numbers only (never
+  coupling sidebar text size to code-editor zoom).
 
 ### Counting rules
 

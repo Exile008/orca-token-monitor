@@ -5,8 +5,9 @@ import * as path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import * as worker from './worker.ts'
 import type { PanelRequestContext } from 'orca/worker'
-import { TelemetryService } from './worker.ts'
-import type { TelemetrySnapshot } from './protocol.ts'
+import { opaqueWorkspaceId, TelemetryService } from './worker.ts'
+import { FOCUSED_WORKSPACE, type TelemetrySnapshot } from './protocol.ts'
+import { pathFromWorkspaceId } from './engine.ts'
 import { defaultRoots, fileDegraded, fileTotals, FileStore, type Roots } from './resolver.ts'
 import { claudeAdapter } from './adapters/claude.ts'
 import { codexAdapter } from './adapters/codex.ts'
@@ -320,5 +321,75 @@ describe('Worker lifecycle, policies and backfill', () => {
     }
     audit(path.join(root, 'src'))
   })
+  test('redacted folder workspace resolves via worker workspace.readContext without leaking paths and switches folders', () => scratch(async roots => {
+    const folderPath = path.join(roots.orcaData, '示例文件夹')
+    fs.mkdirSync(folderPath, { recursive: true })
+    const wsA = `repo-folder::${folderPath}`
+    const wsB = `repo-folder::${folderPath}::workspace:489b1d75-2cf4-48a6-bc7a-53e5bfcbe9d1`
+    assert.equal(pathFromWorkspaceId(wsA), folderPath)
+    assert.equal(pathFromWorkspaceId(wsB), folderPath)
+
+    let focused = wsA
+    const posts: TelemetrySnapshot[] = []
+    const svc = new TelemetryService({
+      roots,
+      host: {
+        call: async (method, params) => {
+          if (method === 'workspace.readContext') return { workspaceId: focused, branch: '', displayName: focused === wsA ? '示例文件夹' : 'sub-workspace', terminals: [] }
+          if (method === 'workspace.list') {
+            return {
+              workspaces: [
+                { id: wsA, kind: 'folder', name: '示例文件夹', path: folderPath, branch: null, hostId: 'local' },
+                { id: wsB, kind: 'folder', name: 'sub-workspace', path: folderPath, branch: null, hostId: 'local' }
+              ],
+              truncated: false
+            }
+          }
+          if (method === 'agents.list') return { agents: [] }
+          if (method === 'agent.listSessions') {
+            const p = params as { workspaceId?: string } | undefined
+            if (p?.workspaceId === wsA) return { sessions: [{ sessionId: 'sess-a', agent: 'opencode', title: 'Folder A', updatedAt: clock, totalTokens: 1200, running: false }], truncated: false }
+            if (p?.workspaceId === wsB) return { sessions: [{ sessionId: 'sess-b', agent: 'opencode', title: 'Folder B', updatedAt: clock, totalTokens: 3400, running: false }], truncated: false }
+            return { sessions: [], truncated: false }
+          }
+          return {}
+        }
+      },
+      storage: storage(),
+      post: (s) => posts.push(s),
+      log: () => {},
+      now: () => clock
+    })
+    const ac = new AbortController()
+    const lease = svc.attach({ workspaceId: FOCUSED_WORKSPACE, selectedSessionId: 'all' }, context(ac.signal))
+    try {
+      await svc.tick()
+      assert.ok(posts.length >= 1)
+      const first = posts.at(-1)!
+      assert.equal(first.ws, opaqueWorkspaceId(wsA))
+      assert.equal(first.g, 1200)
+      assert.equal(JSON.stringify(first).includes(folderPath), false, 'raw filesystem path must never cross to panel')
+
+      // Selecting a session via the opaque id works synchronously.
+      const filtered = svc.select({ workspaceId: first.ws, selectedSessionId: 'sess-a' }, context(ac.signal))
+      assert.equal(filtered.ok, true)
+      assert.equal(filtered.snapshot?.ws, opaqueWorkspaceId(wsA))
+      assert.equal(filtered.snapshot?.sel, 'sess-a')
+      assert.equal(filtered.snapshot?.g, 1200)
+
+      // Switching to another folder workspace re-resolves via worker workspace.readContext and resets selection.
+      focused = wsB
+      svc.poke({ kind: 'workspace', workspaceId: FOCUSED_WORKSPACE })
+      await svc.tick()
+      const second = posts.at(-1)!
+      assert.equal(second.ws, opaqueWorkspaceId(wsB))
+      assert.equal(second.sel, 'all')
+      assert.equal(second.g, 3400)
+    } finally {
+      ac.abort()
+      await lease
+      await svc.shutdown()
+    }
+  }))
 })
 

@@ -122,36 +122,62 @@ function tree(node) {
 }
 async function ui() {
   const { execFileSync } = await import('node:child_process')
-  const { result } = JSON.parse(execFileSync(cli, ['plugin', 'check', root, '--json'], { encoding: 'utf8', maxBuffer: 8 * MiB }))
-  return Object.fromEntries(result.panels.map(p => {
-    assert.deepEqual(p.issues, []); assert.deepEqual(p.warnings, [])
-    const [components, withText] = tree(p.tree)
-    return [p.scenario, { components, withText }]
-  }))
+  const { result } = JSON.parse(execFileSync(cli, ['plugin', 'validate', root, '--json'], { encoding: 'utf8', maxBuffer: 8 * MiB }))
+  assert.equal(result.valid, true)
+  assert.deepEqual(result.errors, [])
+  const { buildViewModel, createInitialPanelState } = await import('../src/viewmodel.ts')
+  const { renderPanel, countVNodes } = await import('../src/view.ts')
+  const { emptySnapshot, liveSnapshot, idleSnapshot, backfillingSnapshot, remoteSnapshot, FIXTURE_WS } = await import('../src/fixtures.ts')
+  const scenarios = {
+    empty: emptySnapshot(),
+    live: liveSnapshot(),
+    idle: idleSnapshot(),
+    backfill: backfillingSnapshot(),
+    remote: remoteSnapshot()
+  }
+  return Object.fromEntries(
+    Object.entries(scenarios).map(([name, snap]) => {
+      const vm = buildViewModel(createInitialPanelState({ workspaceId: FIXTURE_WS, live: snap }))
+      const vnodes = countVNodes(renderPanel(vm))
+      assert.ok(vnodes > 0 && vnodes <= 720)
+      return [name, { vnodes }]
+    })
+  )
 }
 async function measurePanelSwitch() {
-  const { mount, mockHost } = await import('orca/testing')
-  const panel = await import('../src/panel.tsx')
+  const { createPanelController } = await import('../src/panel-client.ts')
+  const { collectVNodeText } = await import('../src/view.ts')
   const { FIXTURE_WS, liveSnapshot } = await import('../src/fixtures.ts')
-  const view = await mount(panel, { host: mockHost({ results: { 'workspace.readContext': {
-    workspaceId: FIXTURE_WS, branch: 'main', displayName: 'qa', terminals: []
-  } }, requests: {
-    'telemetry.select': p => ({ ok: true, snapshot: { ...liveSnapshot(), sel: p.selectedSessionId, tps: p.selectedSessionId === 'all' ? 100 : 50 } }),
-    'telemetry.attach': { ok: true, reason: 'expired' }, 'telemetry.poke': { ok: true }
-  } }) })
+  let lastTree = null
+  const ctrl = createPanelController({
+    locale: 'en-US',
+    readWorkspaceContext: async () => ({ workspaceId: FIXTURE_WS }),
+    requestAttach: (_in, opts) => new Promise(resolve => opts.signal.addEventListener('abort', () => resolve({ ok: false, reason: 'aborted' }))),
+    requestSelect: async p => ({ ok: true, snapshot: { ...liveSnapshot(), sel: p.selectedSessionId, tps: p.selectedSessionId === 'all' ? 100 : 50 } }),
+    requestPoke: async () => ({ ok: true }),
+    onSnapshot: () => ({ dispose() {} }),
+    onWorkspaceChanged: () => ({ dispose() {} }),
+    onAgentStatusChanged: () => ({ dispose() {} }),
+    storageGet: async () => null,
+    storageSet: async () => {},
+    storageDelete: async () => {},
+    onRender: (_vm, tree) => { lastTree = tree }
+  })
+  await ctrl.start()
   try {
     const samples = []
     for (let i = 0; i < 45; i++) {
       const chosen = i % 2 ? 'all' : 's-codex-1'
       const t = performance.now()
-      await view.select({ type: 'Select' }, chosen)
+      ctrl.selectSession(chosen)
+      await Promise.resolve()
+      await Promise.resolve()
       const ms = elapsed(t)
-      assert.ok(view.find({ type: 'Heading', text: chosen === 'all' ? '100.0 tok/s' : '50.0 tok/s' }))
+      assert.ok(collectVNodeText(lastTree).includes(chosen === 'all' ? '100.0 tok/s' : '50.0 tok/s'))
       if (i >= 5) samples.push(ms)
     }
-    assert.deepEqual([view.errors, view.warnings, view.refusals], [[], [], []])
     return summary(samples)
-  } finally { await view.unmount() }
+  } finally { ctrl.dispose() }
 }
 async function runParent() {
   const { execFileSync } = await import('node:child_process')

@@ -10,6 +10,7 @@
 
 import type { OrcaWorkerApi, PanelRequestContext } from 'orca/worker'
 import {
+  FOCUSED_WORKSPACE,
   LEASE_HOLD_MS,
   type AttachInput,
   type AttachOutput,
@@ -57,6 +58,18 @@ function cleanId(v: unknown): string | null {
 function cleanSel(v: unknown): string {
   return typeof v === 'string' && v.length > 0 && jsonSize(v) <= 256 ? v : 'all'
 }
+function isRedactedRef(ws: string | null): boolean {
+  return ws === FOCUSED_WORKSPACE || (ws !== null && ws.startsWith('opaque:'))
+}
+/** Stable opaque id returned to panels when Orca redacted the workspace id from the panel surface. */
+export function opaqueWorkspaceId(realId: string): string {
+  let h = 0x811c9dc5
+  for (let i = 0; i < realId.length; i++) {
+    h ^= realId.charCodeAt(i)
+    h = Math.imul(h, 0x01000193)
+  }
+  return `opaque:${(h >>> 0).toString(16)}`
+}
 
 export class TelemetryService {
   readonly engine: Engine
@@ -65,6 +78,9 @@ export class TelemetryService {
   readonly leases = new Map<string, Lease>()
   private readonly prefs = new Map<string, { ws: string | null; sel: string }>()
   private readonly pokeDirty = new Set<string>()
+  private readonly opaqueToReal = new Map<string, string>()
+  private focusedRealWs: string | null = null
+  private focusedDirty = false
   private rowsDirty = false
   private tickTimer: ReturnType<typeof setTimeout> | null = null
   private tickDueAt = 0
@@ -76,7 +92,7 @@ export class TelemetryService {
   private flushTimer: ReturnType<typeof setTimeout> | null = null
   /** When each recent post went out: at most 20 inside any rolling 10 s, across all panels. */
   private postTimes: number[] = []
-  private readonly pending = new Map<string, TelemetrySnapshot>()
+  private readonly pending = new Map<string, { snap: TelemetrySnapshot; key: string }>()
   private readonly lastKey = new Map<string, string>()
   private rev = 0
   private readonly ready: Promise<void>
@@ -121,6 +137,51 @@ export class TelemetryService {
     }
   }
 
+  private resolveRealWs(ws: string | null): string | null {
+    if (!ws) return null
+    if (ws === FOCUSED_WORKSPACE) return this.focusedRealWs
+    if (ws.startsWith('opaque:')) return this.opaqueToReal.get(ws) ?? this.focusedRealWs
+    return ws
+  }
+
+  private publicWsFor(leaseWs: string | null, realWs: string): string {
+    return isRedactedRef(leaseWs) ? opaqueWorkspaceId(realWs) : (leaseWs ?? realWs)
+  }
+
+  private async refreshFocusedWorkspace(): Promise<void> {
+    try {
+      const ctx = (await this.deps.host.call('workspace.readContext', {})) as { workspaceId?: unknown } | null
+      const real = cleanId(ctx?.workspaceId)
+      if (!real) {
+        this.focusedRealWs = null
+        return
+      }
+      const opaque = opaqueWorkspaceId(real)
+      this.opaqueToReal.set(opaque, real)
+      if (this.opaqueToReal.size > 32) {
+        const oldest = this.opaqueToReal.keys().next().value
+        if (oldest !== undefined) this.opaqueToReal.delete(oldest)
+      }
+      const changed = real !== this.focusedRealWs
+      this.focusedRealWs = real
+      if (changed) this.pokeDirty.add(real)
+      for (const l of this.leases.values()) {
+        if (!isRedactedRef(l.ws)) continue
+        if (l.ws !== opaque) {
+          const resetSel = l.ws !== FOCUSED_WORKSPACE && changed
+          l.ws = opaque
+          if (resetSel) l.sel = 'all'
+          this.prefs.set(l.panel, { ws: l.ws, sel: l.sel })
+          this.lastKey.delete(l.panel)
+        } else if (changed) {
+          this.lastKey.delete(l.panel)
+        }
+      }
+    } catch {
+      /* keep the previous focused workspace on a transient host error */
+    }
+  }
+
   // -------------------------------------------------------------------------------------------
   // Requests
 
@@ -148,9 +209,13 @@ export class TelemetryService {
         clearTimeout(this.graceTimer)
         this.graceTimer = null
       }
-      if (ws) {
-        const st = this.engine.workspace(ws)
-        if (!st.discoveredAt) this.pokeDirty.add(ws)
+      if (ws === FOCUSED_WORKSPACE || (ws !== null && ws.startsWith('opaque:') && !this.opaqueToReal.has(ws))) {
+        this.focusedDirty = true
+      }
+      const real = this.resolveRealWs(ws)
+      if (real) {
+        const st = this.engine.workspace(real)
+        if (!st.discoveredAt) this.pokeDirty.add(real)
       }
       this.lastKey.delete(panel)
       this.scheduleTick(0)
@@ -194,11 +259,26 @@ export class TelemetryService {
       lease.sel = sel
     }
     if (!ws) return { ok: true, snapshot: null }
-    const st = this.engine.workspace(ws)
-    if (!st.discoveredAt) this.pokeDirty.add(ws)
+    if (ws === FOCUSED_WORKSPACE) {
+      this.focusedDirty = true
+      this.lastKey.delete(panel)
+      this.pending.delete(panel)
+      if (this.leases.size > 0) this.scheduleTick(0)
+      return { ok: true, snapshot: null }
+    }
+    const real = ws.startsWith('opaque:') ? (this.opaqueToReal.get(ws) ?? null) : ws
+    if (!real) {
+      this.focusedDirty = true
+      this.lastKey.delete(panel)
+      this.pending.delete(panel)
+      if (this.leases.size > 0) this.scheduleTick(0)
+      return { ok: true, snapshot: null }
+    }
+    const st = this.engine.workspace(real)
+    if (!st.discoveredAt) this.pokeDirty.add(real)
     if (this.leases.size > 0) this.scheduleTick(0)
     if (!st.discoveredAt) return { ok: true, snapshot: null }
-    const snap = this.engine.snapshot(ws, sel, ++this.rev)
+    const snap = this.engine.snapshot(real, sel, ++this.rev, this.publicWsFor(ws, real))
     this.lastKey.set(panel, keyOf(snap))
     this.pending.delete(panel)
     return { ok: true, snapshot: snap }
@@ -208,14 +288,19 @@ export class TelemetryService {
     const ws = cleanId(input?.workspaceId)
     if (input?.kind === 'workspace') {
       this.rowsDirty = true
-      if (ws) this.pokeDirty.add(ws)
+      if (isRedactedRef(ws)) this.focusedDirty = true
+      else if (ws) this.pokeDirty.add(ws)
+      else for (const l of this.leases.values()) if (isRedactedRef(l.ws)) this.focusedDirty = true
       if (this.leases.size > 0) this.scheduleTick(50)
       return { ok: true }
     }
     const sid = cleanId(input?.sessionId)
     const state = typeof input?.state === 'string' ? input.state : null
     this.engine.applyAgentHint(ws, sid, state)
-    for (const l of this.leases.values()) if (l.ws && (!ws || l.ws === ws || this.engine.workspaces.get(l.ws)?.row?.id === ws)) this.pokeDirty.add(l.ws)
+    for (const l of this.leases.values()) {
+      const real = this.resolveRealWs(l.ws)
+      if (real && (!ws || real === ws || this.engine.workspaces.get(real)?.row?.id === ws)) this.pokeDirty.add(real)
+    }
     if (this.leases.size > 0) this.scheduleTick(250)
     return { ok: true }
   }
@@ -246,7 +331,10 @@ export class TelemetryService {
 
   private activeWorkspaces(): WorkspaceState[] {
     const ids = new Set<string>()
-    for (const l of this.leases.values()) if (l.ws) ids.add(l.ws)
+    for (const l of this.leases.values()) {
+      const real = this.resolveRealWs(l.ws)
+      if (real) ids.add(real)
+    }
     return [...ids].map((id) => this.engine.workspace(id))
   }
 
@@ -256,16 +344,24 @@ export class TelemetryService {
       return
     }
     this.ticking = true
-    let nextDelay = 10_000
+    let nextDelay = 30_000
     try {
       await this.ready
       const forceRows = this.rowsDirty
       this.rowsDirty = false
+      const needsFocused =
+        this.focusedDirty || [...this.leases.values()].some((l) => isRedactedRef(l.ws) && !this.resolveRealWs(l.ws))
+      if (needsFocused) {
+        this.focusedDirty = false
+        await this.refreshFocusedWorkspace()
+      }
       for (const ws of this.activeWorkspaces()) {
         if (this.leases.size === 0) break
         const now = this.now()
         const working = this.engine.workingCount(ws) > 0
-        const due = !ws.discoveredAt || this.pokeDirty.has(ws.id) || now - ws.discoveredAt > (working ? 5_000 : 30_000)
+        const longIdle = !working && ws.discoveredAt > 0 && now - Math.max(this.lastFileActivity(ws), ws.discoveredAt) >= 600_000
+        const discoverEvery = working ? 5_000 : longIdle ? 60_000 : 30_000
+        const due = !ws.discoveredAt || this.pokeDirty.has(ws.id) || now - ws.discoveredAt > discoverEvery
         if (due) {
           this.pokeDirty.delete(ws.id)
           try {
@@ -292,14 +388,25 @@ export class TelemetryService {
     }
   }
 
-  /** 1 s while an agent works, 2 s shortly after activity, else one stat pass per 10 s. */
-  private cadence(ws: WorkspaceState): number {
-    if (this.engine.workingCount(ws) > 0) return 1_000
-    const now = this.now()
+  private lastFileActivity(ws: WorkspaceState): number {
+    let latest = 0
     for (const p of ws.files) {
       const f = this.engine.store.files.get(p)
-      if (f && (now - f.lastGrowthMs < 30_000 || now - f.tail.lastEventMs < 40_000)) return 2_000
+      if (!f) continue
+      if (f.lastGrowthMs > latest) latest = f.lastGrowthMs
+      if (f.tail.lastEventMs > latest) latest = f.tail.lastEventMs
     }
+    return latest
+  }
+
+  /** 350 ms while an agent works, 1–2 s shortly after activity, 10 s idle, 30 s after 10 idle min. */
+  private cadence(ws: WorkspaceState): number {
+    if (this.engine.workingCount(ws) > 0) return 350
+    const now = this.now()
+    const lastAct = this.lastFileActivity(ws)
+    if (lastAct > 0 && now - lastAct < 15_000) return 1_000
+    if (lastAct > 0 && now - lastAct < 40_000) return 2_000
+    if (ws.discoveredAt > 0 && now - Math.max(lastAct, ws.discoveredAt) >= 600_000) return 30_000
     return 10_000
   }
 
@@ -327,10 +434,11 @@ export class TelemetryService {
 
   private publish(): void {
     for (const l of this.leases.values()) {
-      if (!l.ws) continue
-      const ws = this.engine.workspaces.get(l.ws)
+      const real = this.resolveRealWs(l.ws)
+      if (!real) continue
+      const ws = this.engine.workspaces.get(real)
       if (!ws || !ws.discoveredAt) continue
-      const snap = this.engine.snapshot(l.ws, l.sel, this.rev + 1)
+      const snap = this.engine.snapshot(real, l.sel, this.rev + 1, this.publicWsFor(l.ws, real))
       const key = keyOf(snap)
       if (this.lastKey.get(l.panel) === key) {
         // Back to what this panel already shows: a queued newer value is superseded, never sent.
@@ -338,7 +446,7 @@ export class TelemetryService {
         continue
       }
       this.rev++
-      this.pending.set(l.panel, snap)
+      this.pending.set(l.panel, { snap, key })
     }
     this.flushPosts()
   }
@@ -347,14 +455,14 @@ export class TelemetryService {
     const now = this.now()
     const times = this.postTimes
     while (times.length && times[0] <= now - POST_WINDOW_MS) times.shift()
-    for (const [panel, snap] of [...this.pending]) {
+    for (const [panel, { snap, key }] of [...this.pending]) {
       if (times.length >= POST_CAPACITY) break
       if (!this.leases.has(panel)) {
         this.pending.delete(panel)
         continue
       }
       this.pending.delete(panel)
-      this.lastKey.set(panel, keyOf(snap))
+      this.lastKey.set(panel, key)
       times.push(now)
       try {
         this.deps.post(snap, panel)

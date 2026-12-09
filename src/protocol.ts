@@ -2,7 +2,7 @@
 // Everything here is plain JSON so it crosses Orca's bridge unchanged.
 
 /** Bumped whenever the snapshot shape changes; the panel ignores snapshots of another version. */
-export const SNAPSHOT_VERSION = 1 as const
+export const SNAPSHOT_VERSION = 2 as const
 
 /** Hard cap on a serialized snapshot (bytes of JSON). The worker trims lists to fit. */
 export const SNAPSHOT_MAX_BYTES = 4096
@@ -12,6 +12,13 @@ export const SNAPSHOT_MAX_BYTES = 4096
  * `[inFresh, cacheRead, cacheWrite, out, think]`. `think` is a subset of `out`.
  */
 export type BucketTuple = [number, number, number, number, number]
+
+/**
+ * One completed step for the panel chart, relative to `stepsBase`:
+ * `[startOffsetMs, durationMs, outputTokens, agentIndex, coarseFlag]`.
+ * `agentIndex` indexes `agents` (`-1` when the agent row was trimmed); `coarseFlag` is `1` when estimated.
+ */
+export type StepTuple = [number, number, number, number, number]
 
 export type RateMode = 'LIVE' | 'LAST_TURN' | 'IDLE'
 export type SparklineKind = 'live-120s' | 'turn-steps' | 'none'
@@ -82,10 +89,16 @@ export type TelemetrySnapshot = {
   /** Pure live-window throughput; exactly 0 when no event ended in the last 10 s. */
   live: number
   peak: number | null
+  /** Average tok/s across the most recent turn in scope, or null. */
+  lastTurnTps: number | null
   /** Start of the current generation wait (ms), when an agent is working. */
   gen: number | null
   spark: string
   sparkKind: SparklineKind
+  /** Epoch ms base for `steps` (`0` when `steps` is empty). */
+  stepsBase: number
+  /** Up to 24 recent steps (last 120 s when active, else the most recent turn). */
+  steps: StepTuple[]
   /** Agents currently `working` in scope. */
   working: number
   /** Scope totals. */
@@ -117,6 +130,14 @@ export type PokeOutput = { ok: boolean }
 /** How long the worker holds a lease before answering, and the panel's request timeout. */
 export const LEASE_HOLD_MS = 95_000
 export const LEASE_TIMEOUT_MS = 120_000
+
+/**
+ * Sentinel sent by the panel when Orca reports a focused workspace whose `workspaceId` was
+ * redacted from the panel surface (for example, local folder projects without an `identity:` key).
+ * The worker resolves the focused workspace via its own `workspace.readContext` call and tags
+ * snapshots with an opaque hashed id (`opaque:<hex>`) so raw filesystem paths never cross to the panel.
+ */
+export const FOCUSED_WORKSPACE = '@focused'
 
 declare module 'orca' {
   interface PluginRequests {

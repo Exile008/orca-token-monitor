@@ -36,12 +36,6 @@ export function canonicalPath(p: string, useCache = true): string | null {
   return out
 }
 
-/** Forgets cached resolutions (a path may have been replaced by a symlink). */
-export function forgetCanonical(p?: string): void {
-  if (p === undefined) cache.clear()
-  else cache.delete(path.resolve(p))
-}
-
 /** `rel` (from `path.relative`) stays inside its base. */
 export function relInside(rel: string): boolean {
   if (rel === '') return true
