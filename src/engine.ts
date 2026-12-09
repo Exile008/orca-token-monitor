@@ -368,9 +368,11 @@ export class Engine {
         if (p) files.add(store.track(p, 'antigravity', sid, null, ws.id).path)
       }
     }
-    // Claude sessions Orca has not listed: written in the last 15 minutes, or, where Orca lists no
-    // session at all for the folder (its chat conversations and bots), in the last three days.
-    const extraWindow = ws.sessions.length === 0 ? 3 * DAY : 15 * 60_000
+    // Claude sessions Orca has not listed: written in the last 15 minutes or, in a folder workspace
+    // (bots, chat folders) or one Orca lists no session for, in the last three days. A bot's history
+    // can be filled with its scheduled runs of another agent, pushing its Claude chats out of the
+    // 50 sessions Orca lists.
+    const extraWindow = ws.sessions.length === 0 || ws.row?.kind === 'folder' ? 3 * DAY : 15 * 60_000
     for (const r of store.claude.recentInWorkspace(wsPath, now, extraWindow)) {
       if (wanted.has(r.sessionId)) continue
       files.add(store.track(r.path, 'claude', r.sessionId, null, ws.id).path)

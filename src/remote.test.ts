@@ -185,7 +185,8 @@ describe('Orca chats and bots (no terminal)', () => {
       async call(method: string) {
         if (method === 'workspace.list') return { workspaces: [{ id: 'folder:f1', path: botDir, name: 'buddy', hostId: null, kind: 'folder' }] }
         if (method === 'agents.list') return { agents: [] }
-        if (method === 'agent.listSessions') return { sessions: [] }
+        // The bot's history is full of another agent's scheduled runs; its Claude chat is not listed.
+        if (method === 'agent.listSessions') return { sessions: [{ sessionId: 'run-1', agent: 'gemini', title: 'hourly run', updatedAt: T0, totalTokens: 9, running: false }] }
         throw Error(method)
       }
     }
