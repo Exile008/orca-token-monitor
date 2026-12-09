@@ -1,5 +1,7 @@
 # Token Monitor
 
+**English** | [简体中文](./README.zh-CN.md)
+
 An Orca right-sidebar panel that shows, for the focused workspace, how fast your agents are
 generating and where the tokens went: live output tok/s, an interactive recent-requests rate chart,
 canonical token buckets, context occupancy, a per-agent breakdown (with subagents) and the
